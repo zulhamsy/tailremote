@@ -257,6 +257,15 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         }
     }
 
+    /* Hide the physical display behind a headless output before the display is
+       resolved or the session/capture is created. Activate first: privacy is
+       authoritative, so a client request for a physical display must be
+       redirected to the headless output before the existence check and before
+       capture targets it — otherwise the first session would capture (and
+       stream) the now-empty physical output. */
+    tr_host_privacy_maybe_activate(host);
+    display_id = tr_privacy_effective_display(&host->privacy, display_id);
+
     /* Verify display exists */
     tr_display_t displays[TR_MAX_DISPLAYS];
     int dcount = tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
@@ -273,10 +282,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tailhttp_send_error(conn, 404, "Display unavailable", NULL, false);
         return;
     }
-
-    /* Hide the physical display behind a headless output before the session or
-       capture is created, so the client streams the private surface. */
-    tr_host_privacy_maybe_activate(host);
 
     /* Collect host IPs for ICE answer */
     char ip_storage[8][64];

@@ -87,7 +87,13 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "localSettings", local);
 
     tr_jb_kv_arr_begin(&jb, "displays");
+    bool privacy_active = tr_privacy_is_active(&host->privacy);
     for (int i = 0; i < disp_count; ++i) {
+        /* Privacy is authoritative over the client's display choice: while
+           active, withhold physical outputs so the client can only pick the
+           streamed headless output (tr_host_handle_offer redirects any physical
+           request to it as well). */
+        if (privacy_active && !displays[i].headless) continue;
         tr_host_write_display_json(&jb, &displays[i]);
     }
     tr_jb_arr_end(&jb);

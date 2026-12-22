@@ -77,6 +77,11 @@ bool tr_privacy_is_active(const tr_privacy_t *p) {
     return p && p->active;
 }
 
+const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested) {
+    if (p && p->active && p->headless[0]) return p->headless;
+    return requested;
+}
+
 int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t warn_cap) {
     if (!p || !p->ops) {
         set_warn(warn, warn_cap, "privacy controller not initialised");

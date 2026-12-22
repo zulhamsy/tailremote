@@ -261,6 +261,35 @@ static void test_bad_targets(void) {
     assert(g_created == 0);
 }
 
+/* effective_display: while active a physical request is redirected to the
+   headless output; otherwise the request is returned unchanged. */
+static void test_effective_display(void) {
+    reset();
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+
+    /* inactive: requested passes through untouched */
+    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), "eDP-1") == 0);
+
+    /* active + headless set: redirected to the headless output */
+    p.active = true;
+    snprintf(p.headless, sizeof(p.headless), "%s", "TAILREMOTE");
+    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), "TAILREMOTE") == 0);
+    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), "TAILREMOTE") == 0);
+
+    /* active but no headless recorded: requested passes through unchanged */
+    p.headless[0] = '\0';
+    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), "DP-2") == 0);
+
+    /* NULL controller: no privacy state, so the request is returned as-is */
+    assert(strcmp(tr_privacy_effective_display(NULL, "eDP-1"), "eDP-1") == 0);
+
+    /* active with a headless set returns it even for a NULL request */
+    p.active = true;
+    snprintf(p.headless, sizeof(p.headless), "%s", "TAILREMOTE");
+    assert(strcmp(tr_privacy_effective_display(&p, NULL), "TAILREMOTE") == 0);
+}
+
 /* recover with no in-memory history (host restart): discover the headless
    output from the monitor list and sweep its workspace back to the first
    non-headless monitor. */
@@ -291,6 +320,7 @@ int main(void) {
     test_rollback_ensure_failure();
     test_rollback_move_failure();
     test_bad_targets();
+    test_effective_display();
     test_recover_no_history();
     puts("ok");
     return 0;

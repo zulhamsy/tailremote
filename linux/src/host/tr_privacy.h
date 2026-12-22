@@ -65,6 +65,12 @@ void tr_privacy_recover(tr_privacy_t *p);
 
 bool tr_privacy_is_active(const tr_privacy_t *p);
 
+/* Privacy is authoritative over the client's display choice: while active and a
+   headless output is known, return that output's id so a physical display
+   request is redirected to the streamed output; otherwise return requested
+   unchanged. Pure: no tr_hypr / tr_capture calls. */
+const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested);
+
 #ifdef __cplusplus
 }
 #endif

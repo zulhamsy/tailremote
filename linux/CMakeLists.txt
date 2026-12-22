@@ -121,6 +121,7 @@ set(TR_WOL_SOURCES
 
 set(TR_LINUX_SOURCES
   src/tr_json.c
+  src/tr_hypr.c
   src/tr_proc.c
   src/util/tr_proc_spawn.c
   src/util/tr_curl.c
@@ -354,6 +355,25 @@ if(BUILD_TESTING)
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   add_test(NAME test_settings_privacy COMMAND test_settings_privacy)
+
+  add_executable(test_hypr_parse
+    tests/test_hypr_parse.c
+    src/tr_hypr.c
+    src/util/tr_hypr.c
+    src/tr_proc.c
+    src/tr_json.c
+  )
+  target_include_directories(test_hypr_parse PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_hypr_parse PRIVATE _GNU_SOURCE)
+  target_compile_options(test_hypr_parse PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_hypr_parse PRIVATE dl m)
+  add_test(NAME test_hypr_parse COMMAND test_hypr_parse)
 
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c

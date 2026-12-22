@@ -3,8 +3,8 @@
 #endif
 
 #include "tr_capture_internal.h"
+#include "tr_hypr.h"
 #include "tr_json.h"
-#include "util/tr_hypr.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
 #include <math.h>
@@ -12,11 +12,6 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <wayland-client.h>
-
-enum {
-    TR_HYPRCTL_TIMEOUT_MS = 2000,
-    TR_HYPRCTL_MAX_BYTES  = 1024 * 1024,
-};
 
 static bool has_hyprland_sig(void) {
     const char *sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
@@ -27,15 +22,11 @@ bool tr_capture_supports_virtual_display(void) {
     return has_hyprland_sig() || tr_capture_has_sway_sock();
 }
 
-static int run_hyprctl(const char *const argv[], char **out_buf, size_t *out_len) {
-    return tr_hypr_ctl_run(argv, TR_HYPRCTL_TIMEOUT_MS, TR_HYPRCTL_MAX_BYTES, out_buf, out_len);
-}
-
 static int list_displays_hypr(tr_display_t *out, int max_out) {
-    const char *argv[] = {"hyprctl", "-j", "monitors", NULL};
+    char *argv[] = {"hyprctl", "-j", "monitors", NULL};
     char *json = NULL;
     size_t json_len = 0;
-    if (run_hyprctl(argv, &json, &json_len) != 0 || !json) {
+    if (tr_hypr_run(argv, &json, &json_len) != 0 || !json) {
         free(json);
         return -1;
     }
@@ -452,8 +443,8 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     }
 
     if (!exists) {
-        const char *create_argv[] = {"hyprctl", "output", "create", "headless", "TAILREMOTE", NULL};
-        if (run_hyprctl(create_argv, NULL, NULL) != 0) {
+        char *create_argv[] = {"hyprctl", "output", "create", "headless", "TAILREMOTE", NULL};
+        if (tr_hypr_run(create_argv, NULL, NULL) != 0) {
             fprintf(stderr, "[capture] hyprctl output create headless TAILREMOTE failed\n");
             return -1;
         }
@@ -462,10 +453,10 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     char rule[128];
     snprintf(rule, sizeof(rule), "%s,%dx%d@%d,auto,%.2f",
              mon_name, width, height, fps, (double)scale);
-    const char *mode_argv[] = {"hyprctl", "keyword", "monitor", rule, NULL};
+    char *mode_argv[] = {"hyprctl", "keyword", "monitor", rule, NULL};
     char *mode_out = NULL;
     size_t mode_out_len = 0;
-    int mode_rc = run_hyprctl(mode_argv, &mode_out, &mode_out_len);
+    int mode_rc = tr_hypr_run(mode_argv, &mode_out, &mode_out_len);
     bool need_lua = (mode_rc != 0) ||
                     (mode_out && strstr(mode_out, "unknown request") != NULL);
     free(mode_out);
@@ -475,8 +466,8 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
         snprintf(lua_expr, sizeof(lua_expr),
                  "hl.monitor({output = \"%s\", mode = \"%dx%d@%d\", position = \"auto\", scale = %.2f})",
                  mon_name, width, height, fps, (double)scale);
-        const char *eval_argv[] = {"hyprctl", "eval", lua_expr, NULL};
-        if (run_hyprctl(eval_argv, NULL, NULL) != 0) {
+        char *eval_argv[] = {"hyprctl", "eval", lua_expr, NULL};
+        if (tr_hypr_run(eval_argv, NULL, NULL) != 0) {
             fprintf(stderr, "[capture] hyprctl eval '%s' failed\n", lua_expr);
             if (!exists) {
                 (void)tr_capture_remove_headless(mon_name);
@@ -514,8 +505,8 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 int tr_capture_remove_headless(const char *name) {
     if (has_hyprland_sig()) {
         const char *target = (name && name[0]) ? name : "TAILREMOTE";
-        const char *argv[] = {"hyprctl", "output", "remove", target, NULL};
-        return run_hyprctl(argv, NULL, NULL);
+        char *argv[] = {"hyprctl", "output", "remove", (char *)target, NULL};
+        return tr_hypr_run(argv, NULL, NULL);
     }
     if (tr_capture_has_sway_sock()) {
         return tr_capture_sway_remove_headless(name);
@@ -558,10 +549,10 @@ void tr_capture_wake_dpms(void) {
         }
         return;
     }
-    const char *argv_mon[] = {"hyprctl", "-j", "monitors", NULL};
+    char *argv_mon[] = {"hyprctl", "-j", "monitors", NULL};
     char *json = NULL;
     size_t json_len = 0;
-    if (run_hyprctl(argv_mon, &json, &json_len) == 0 && json) {
+    if (tr_hypr_run(argv_mon, &json, &json_len) == 0 && json) {
         bool any_off = json_has_dpms_off(json, json_len);
         free(json);
         if (!any_off) {
@@ -571,12 +562,12 @@ void tr_capture_wake_dpms(void) {
         free(json);
     }
 
-    const char *argv_lua[] = {"hyprctl", "dispatch", "hl.dsp.dpms(\"on\")", NULL};
-    if (run_hyprctl(argv_lua, NULL, NULL) == 0) {
+    char *argv_lua[] = {"hyprctl", "dispatch", "hl.dsp.dpms(\"on\")", NULL};
+    if (tr_hypr_run(argv_lua, NULL, NULL) == 0) {
         return;
     }
-    const char *argv_legacy[] = {"hyprctl", "dispatch", "dpms", "on", NULL};
-    (void)run_hyprctl(argv_legacy, NULL, NULL);
+    char *argv_legacy[] = {"hyprctl", "dispatch", "dpms", "on", NULL};
+    (void)tr_hypr_run(argv_legacy, NULL, NULL);
 }
 
 static pthread_mutex_t g_cursor_hide_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -586,23 +577,23 @@ static void hypr_set_cursor_invisible(bool invisible) {
     if (!has_hyprland_sig()) {
         return;
     }
-    const char *kw_argv[] = {"hyprctl", "keyword", "cursor:invisible",
-                             invisible ? "true" : "false", NULL};
+    char *kw_argv[] = {"hyprctl", "keyword", "cursor:invisible",
+                       invisible ? "true" : "false", NULL};
     char *kw_out = NULL;
     size_t kw_out_len = 0;
-    int kw_rc = run_hyprctl(kw_argv, &kw_out, &kw_out_len);
+    int kw_rc = tr_hypr_run(kw_argv, &kw_out, &kw_out_len);
     bool need_lua = (kw_rc != 0) ||
                     (kw_out && strstr(kw_out, "unknown request") != NULL);
     free(kw_out);
 
     if (need_lua) {
-        const char *eval_argv[] = {
+        char *eval_argv[] = {
             "hyprctl", "eval",
             invisible ? "hl.config({cursor = {invisible = true}})"
                       : "hl.config({cursor = {invisible = false}})",
             NULL
         };
-        (void)run_hyprctl(eval_argv, NULL, NULL);
+        (void)tr_hypr_run(eval_argv, NULL, NULL);
     }
 }
 

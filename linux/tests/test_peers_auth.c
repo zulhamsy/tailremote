@@ -14,6 +14,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+void tr_transfer_clipboard_begin(tr_transfer_t *t) { (void)t; }
+void tr_transfer_clipboard_suppress(tr_transfer_t *t) { (void)t; }
+void tr_transfer_download(tr_transfer_t *t, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+    (void)t; (void)req;
+    tailhttp_send_error(conn, 404, "File is no longer available.", NULL, false);
+}
+
 static bool g_trusted_proxy = true;
 
 bool tr_tailscale_is_trusted_loopback_proxy(const char *peer_ip, uint16_t peer_port,

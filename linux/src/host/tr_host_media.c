@@ -153,10 +153,28 @@ static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
     tailrtc_send_audio_packet(s->rtc, opus_data, opus_len, rtp_ts);
 }
 
+static bool clipboard_event(void *ctx, const uint8_t *frame, size_t len, uint64_t revision) {
+    tr_host_t *host = ctx;
+    bool active = false;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+        tr_session_t *s = host->sessions[i];
+        if (!s || !s->clipboard_ready || !atomic_load(&s->connected) ||
+            atomic_load(&s->tearing_down)) continue;
+        active = true;
+        if (frame && s->rtc && s->clipboard_revision != revision &&
+            tailrtc_send_datachannel_binary(s->rtc, frame, len) >= 0)
+            s->clipboard_revision = revision;
+    }
+    pthread_mutex_unlock(&host->mu);
+    return active;
+}
+
 static void on_rtc_connected(void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || atomic_load(&s->tearing_down)) return;
     atomic_store(&s->connected, true);
+    tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
     atomic_store(&s->disconnected_ms, 0);
     atomic_store(&s->force_idr, true);
     pthread_mutex_lock(&s->media_mu);
@@ -212,6 +230,11 @@ static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
 void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label) {
     if (!s || !s->rtc || !label) return;
     if (strcmp(label, "input") == 0) {
+        pthread_mutex_lock(&s->host->mu);
+        s->clipboard_ready = true;
+        s->clipboard_revision = 0;
+        pthread_mutex_unlock(&s->host->mu);
+        tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
         const uint8_t msg[2] = { 0x10u, 0u };
         tailrtc_send_datachannel_binary(s->rtc, msg, sizeof(msg));
         if (atomic_load(&s->codec_mismatch)) {

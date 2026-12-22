@@ -131,6 +131,7 @@ set(TR_LINUX_SOURCES
   src/tr_tailscale.c
   src/transfer/tr_transfer.c
   src/transfer/tr_transfer_clipboard.c
+  src/transfer/tr_transfer_export.c
   ${TR_WOL_SOURCES}
   src/mdns/tr_mdns.c
   src/host/tr_host.c
@@ -816,4 +817,17 @@ if(LIBEI_FOUND AND SYSTEMD_FOUND)
       target_link_libraries(${target} PRIVATE PkgConfig::LIBEI)
     endif()
   endforeach()
+endif()
+
+if(BUILD_TESTING)
+  add_executable(test_transfer_export tests/test_transfer_export.c src/tr_json.c
+    src/tr_proc.c src/util/tr_proc_spawn.c
+    src/transfer/tr_transfer.c src/transfer/tr_transfer_clipboard.c
+    src/transfer/tr_transfer_export.c src/tr_clipboard_wayland.c)
+  target_include_directories(test_transfer_export PRIVATE include src)
+  target_compile_definitions(test_transfer_export PRIVATE _GNU_SOURCE)
+  target_compile_options(test_transfer_export PRIVATE -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)
+  target_link_libraries(test_transfer_export PRIVATE tailhttp pthread)
+  add_test(NAME test_transfer_export COMMAND test_transfer_export)
 endif()

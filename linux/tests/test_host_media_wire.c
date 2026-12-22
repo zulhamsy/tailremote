@@ -14,6 +14,10 @@
         }                                                                       \
     } while (0)
 
+void tr_transfer_monitor_clipboard(tr_transfer_t *t, tr_clipboard_event_cb cb, void *ctx) {
+    (void)t; (void)cb; (void)ctx;
+}
+
 static struct {
     int binary_calls;
     uint8_t binary_buf[64];
@@ -178,8 +182,11 @@ static void write_le_f32(uint8_t *p, float v) {
 }
 
 int main(void) {
+    tr_host_t host = {0};
+    pthread_mutex_init(&host.mu, NULL);
     tr_session_t s;
     memset(&s, 0, sizeof(s));
+    s.host = &host;
     pthread_mutex_init(&s.media_mu, NULL);
     int dummy_rtc = 1;
     int dummy_input = 1;
@@ -313,6 +320,7 @@ int main(void) {
     CHECK(g_rec.binary_buf[0] == 0x12u && g_rec.binary_buf[1] == 0x01u);
 
     pthread_mutex_destroy(&s.media_mu);
+    pthread_mutex_destroy(&host.mu);
     puts("test_host_media_wire: all checks passed");
     return 0;
 }

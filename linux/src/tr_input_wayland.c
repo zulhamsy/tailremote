@@ -196,9 +196,9 @@ void tr_input_sync_events_locked(struct tr_input *in, bool force_roundtrip, bool
     }
 
     bool need_flush = false;
-    if (in->vkbd && in->keymap_dirty) {
-        in->keymap_dirty = false;
+    if (in->vkbd && (in->keymap_dirty || in->main_keymap_restore_pending)) {
         if (tr_input_upload_xkb_keymap(in) == 0) {
+            in->keymap_dirty = false;
             if (in->xkb.num_layouts > 1u) {
                 tr_input_hypr_open_events(&in->hypr);
                 sync_hypr_group_locked(in, false);

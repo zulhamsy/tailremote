@@ -27,13 +27,20 @@ static int refresh_from_mode(const char *mode) {
     return r > 0 ? r : 60;
 }
 
-/* Move every workspace this activation recorded back to where it came from.
-   Returns the number of moves that failed. */
+/* Move every workspace this activation recorded back to where it came from,
+   undoing any block renumber. Returns the number of moves that failed. */
 static int undo_moves(tr_privacy_t *p) {
     if (!p->ops || !p->ops->move_workspace) return 0;
     int fails = 0;
     for (int i = 0; i < p->moved_n; ++i) {
-        if (p->ops->move_workspace(p->moved[i].ws, p->moved[i].from) != 0) fails++;
+        int id = p->moved[i].ws;
+        if (p->ops->move_workspace(id, p->moved[i].from) != 0) {
+            fails++;
+            continue;
+        }
+        if (id != p->moved[i].orig_id && p->ops->change_workspace_id) {
+            (void)p->ops->change_workspace_id(id, p->moved[i].orig_id);
+        }
     }
     p->moved_n = 0;
     return fails;
@@ -97,13 +104,21 @@ static int sweep_off_headless(tr_privacy_t *p, const char *headless, const char 
     for (int i = 0; i < wn; ++i) {
         if (strcmp(ws[i].monitor, headless) != 0) continue;
         const char *dest = fallback;
+        int orig = 0;
         for (int j = 0; j < p->moved_n; ++j) {
             if (p->moved[j].ws == ws[i].id) {
                 dest = p->moved[j].from;
+                orig = p->moved[j].orig_id;
                 break;
             }
         }
-        if (dest && p->ops->move_workspace(ws[i].id, dest) == 0) continue;
+        if (dest && p->ops->move_workspace(ws[i].id, dest) == 0) {
+            /* Undo the block renumber so the workspace returns under its old id. */
+            if (orig != 0 && orig != ws[i].id && p->ops->change_workspace_id) {
+                (void)p->ops->change_workspace_id(ws[i].id, orig);
+            }
+            continue;
+        }
         fails++;
     }
     return fails;
@@ -205,25 +220,63 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         return -1;
     }
 
+    /* Omarchy gives every monitor a block of ten workspace ids and keys Super+N
+       on the focused monitor's block. The headless already owns a block (from
+       the workspace Omarchy placed on it); learn it so moved workspaces can be
+       adopted into that block, otherwise Super+N would never reach them. */
+    p->headless_block = 0;
+    if (p->ops->change_workspace_id) {
+        for (int i = 0; i < wn; ++i) {
+            if (ws[i].id > 0 && strcmp(ws[i].monitor, p->headless) == 0) {
+                p->headless_block = (ws[i].id - 1) / 10;
+                break;
+            }
+        }
+    }
+
     /* Move workspaces off *every* non-headless monitor, not just the target, so
        no physical output keeps showing live work while a remote session is
-       active. Each move records its origin for an exact restore. */
+       active. Each move records its origin and original id for an exact restore,
+       and is adopted into the headless block when we know it. */
     for (int i = 0; i < wn; ++i) {
         if (strcmp(ws[i].monitor, p->headless) == 0) continue; /* already on ours */
         if (monitor_is_headless(mons, mn, ws[i].monitor)) continue; /* another headless */
+
+        int orig = ws[i].id;
+        int cur = orig;
+        if (p->headless_block > 0 && p->ops->change_workspace_id) {
+            int slot = (orig - 1) % 10;
+            if (slot < 0) slot += 10;
+            int target = p->headless_block * 10 + slot + 1;
+            if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
+                cur = target;
+            }
+        }
+
         if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
-            p->ops->move_workspace(ws[i].id, p->headless) != 0) {
+            p->ops->move_workspace(cur, p->headless) != 0) {
+            if (cur != orig && p->ops->change_workspace_id) {
+                (void)p->ops->change_workspace_id(cur, orig);
+            }
             undo_moves(p);
             if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
             p->headless[0] = '\0';
             p->headless_created = false;
             p->target[0] = '\0';
+            p->headless_block = 0;
             set_warn(warn, warn_cap, "could not move a workspace to the headless output");
             return -1;
         }
-        p->moved[p->moved_n].ws = ws[i].id;
+        p->moved[p->moved_n].ws = cur;
+        p->moved[p->moved_n].orig_id = orig;
         snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", ws[i].monitor);
         p->moved_n++;
+    }
+
+    /* Point the compositor focus at the headless so the client's Super+N targets
+       the swapped-in workspaces (best-effort). */
+    if (p->headless_block > 0 && p->ops->focus_monitor) {
+        (void)p->ops->focus_monitor(p->headless);
     }
 
     if (p->ops->draw_surface) {
@@ -280,6 +333,7 @@ int tr_privacy_deactivate(tr_privacy_t *p) {
     p->headless[0] = '\0';
     p->headless_created = false;
     p->target[0] = '\0';
+    p->headless_block = 0;
     return rc;
 }
 
@@ -298,6 +352,7 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
         } else {
             if (p->ops->clear_surface) p->ops->clear_surface();
             p->active = false;
+            p->headless_block = 0;
             return 0; /* nothing stranded: safe to clear the marker */
         }
     }
@@ -320,5 +375,6 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     p->headless[0] = '\0';
     p->headless_created = false;
     p->target[0] = '\0';
+    p->headless_block = 0;
     return rc;
 }

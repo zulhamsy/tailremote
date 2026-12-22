@@ -27,6 +27,14 @@ typedef struct {
        fails activation); clear is idempotent. */
     int (*draw_surface)(const char *monitor);
     void (*clear_surface)(void);
+    /* Omarchy per-monitor workspaces integration (optional; may be NULL).
+       `focus_monitor` moves the compositor focus onto the headless output so the
+       client's Super+N targets the swapped-in workspaces. `change_workspace_id`
+       renumbers a workspace (Omarchy gives each monitor a block of ten ids, so a
+       workspace moved to another monitor must be adopted into that monitor's
+       block or Super+N will never reach it). */
+    int (*focus_monitor)(const char *mon);
+    int (*change_workspace_id)(int ws, int new_id);
 } tr_privacy_ops_t;
 
 /* Production ops backed by tr_hypr + tr_capture. Declared here so the host can
@@ -47,8 +55,14 @@ typedef struct tr_privacy {
     bool headless_created;
     char headless[64];
     char target[64]; /* physical monitor hidden while active */
+    /* Block of ten workspace ids the headless output owns (Omarchy per-monitor
+       workspaces). 0 when unknown / not renumbering: workspaces then keep their
+       ids, which is correct only when the compositor does not key Super+N on the
+       focused monitor's block. */
+    int headless_block;
     struct {
-        int ws;
+        int ws;      /* id while moved (post-renumber) */
+        int orig_id; /* id before activation, to restore on release */
         char from[64];
     } moved[TR_PRIVACY_MAX_MOVED];
     int moved_n;

@@ -36,6 +36,13 @@ static int g_draw_n;
 static int g_clear_n;
 static char g_draw_mon[64];
 
+/* Omarchy per-monitor blocks: renumber calls {from,to} and focus calls */
+static int g_renamed[256][2];
+static int g_renamed_n;
+static int g_rename_fail_from = -1;
+static int g_focus_n;
+static char g_focus_mon[64];
+
 static int fake_list_monitors(tr_hypr_mon_t *out, int cap) {
     int n = g_mon_n < cap ? g_mon_n : cap;
     for (int i = 0; i < n; ++i) out[i] = g_mons[i];
@@ -93,6 +100,25 @@ static void fake_clear_surface(void) {
     g_clear_n++;
 }
 
+static int fake_focus_monitor(const char *mon) {
+    g_focus_n++;
+    snprintf(g_focus_mon, sizeof(g_focus_mon), "%s", mon ? mon : "");
+    return 0;
+}
+
+static int fake_change_workspace_id(int ws, int new_id) {
+    if (ws == g_rename_fail_from) return -1;
+    if (g_renamed_n < (int)(sizeof(g_renamed) / sizeof(g_renamed[0]))) {
+        g_renamed[g_renamed_n][0] = ws;
+        g_renamed[g_renamed_n][1] = new_id;
+        g_renamed_n++;
+    }
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == ws) g_ws[i].id = new_id;
+    }
+    return 0;
+}
+
 static const tr_privacy_ops_t fake_ops = {
     fake_list_monitors,
     fake_list_workspaces,
@@ -101,6 +127,8 @@ static const tr_privacy_ops_t fake_ops = {
     fake_move_workspace,
     fake_draw_surface,
     fake_clear_surface,
+    fake_focus_monitor,
+    fake_change_workspace_id,
 };
 
 /* ---- helpers -------------------------------------------------------------- */
@@ -123,6 +151,10 @@ static void reset(void) {
     g_draw_n = 0;
     g_clear_n = 0;
     g_draw_mon[0] = '\0';
+    g_renamed_n = 0;
+    g_rename_fail_from = -1;
+    g_focus_n = 0;
+    g_focus_mon[0] = '\0';
 }
 
 static void add_mon(const char *name, bool headless, int w, int h, const char *mode, int sn,
@@ -581,9 +613,77 @@ static void test_marker(void) {
     rmdir(dir);
 }
 
+/* Omarchy per-monitor workspaces: the headless owns a block of ten ids; moved
+   workspaces are adopted into that block (so the client's Super+N reaches them)
+   and focus moves to the headless. On release every id is restored. */
+static void test_renumber_into_headless_block(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(3, "eDP-1");
+    add_ws(711, TR_PRIVACY_HEADLESS_NAME); /* Omarchy's own block-71 workspace */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+
+    /* block learned from the headless's own workspace (711 -> block 71) */
+    assert(p.headless_block == 71);
+
+    /* adopted into the headless block: 2 -> 712, 3 -> 713 */
+    assert(g_renamed_n == 2);
+    assert(g_renamed[0][0] == 2 && g_renamed[0][1] == 712);
+    assert(g_renamed[1][0] == 3 && g_renamed[1][1] == 713);
+
+    /* moved to the headless under their new ids */
+    assert(g_moved_n == 2);
+    assert(g_moved[0] == 712 && strcmp(g_moved_to[0], TR_PRIVACY_HEADLESS_NAME) == 0);
+    assert(g_moved[1] == 713 && strcmp(g_moved_to[1], TR_PRIVACY_HEADLESS_NAME) == 0);
+
+    /* focus moved to the headless for the client's Super+N */
+    assert(g_focus_n == 1 && strcmp(g_focus_mon, TR_PRIVACY_HEADLESS_NAME) == 0);
+
+    /* release: moved back to eDP-1 and renumbered to their original ids */
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_removed == 1);
+    assert(g_renamed_n == 4);
+    assert(g_renamed[2][0] == 712 && g_renamed[2][1] == 2);
+    assert(g_renamed[3][0] == 713 && g_renamed[3][1] == 3);
+    int seen2 = 0, seen3 = 0;
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == 2 && strcmp(g_ws[i].monitor, "eDP-1") == 0) seen2 = 1;
+        if (g_ws[i].id == 3 && strcmp(g_ws[i].monitor, "eDP-1") == 0) seen3 = 1;
+    }
+    assert(seen2 && seen3);
+}
+
+/* Without a workspace on the headless yet, its block is unknown: activation
+   keeps the old behaviour (ids unchanged, no focus taken). */
+static void test_no_block_keeps_ids(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+
+    assert(p.headless_block == 0);
+    assert(g_renamed_n == 0);
+    assert(g_focus_n == 0);
+    assert(g_moved_n == 1 && g_moved[0] == 2); /* id unchanged */
+    tr_privacy_deactivate(&p);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
+    test_renumber_into_headless_block();
+    test_no_block_keeps_ids();
     test_other_headless_untouched();
     test_activate_idempotent();
     test_new_workspace_returns();

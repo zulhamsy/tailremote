@@ -264,18 +264,43 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
        concurrent offer; the controller has no internal locking. */
     pthread_mutex_lock(&host->privacy_mu);
     if (!tr_privacy_is_active(&host->privacy)) {
+        /* Write the crash marker BEFORE mutating anything. If the host dies part
+           way through activation (after moving a workspace, before it could be
+           recorded), the next start must still run recovery rather than leave
+           the desktop stranded on the headless output. */
+        host_privacy_marker_write(true);
         char warn[192] = {0};
         if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
+            /* Activation rolled back cleanly, so there is nothing to recover. */
+            host_privacy_marker_write(false);
             pthread_mutex_lock(&host->mu);
             snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
                      warn[0] ? warn : "privacy activation failed");
             pthread_mutex_unlock(&host->mu);
         } else {
-            /* Record that privacy is live so a crash is recovered on next start. */
-            host_privacy_marker_write(true);
+            /* A later successful activation clears any stale warning. */
+            pthread_mutex_lock(&host->mu);
+            host->last_session_error[0] = '\0';
+            pthread_mutex_unlock(&host->mu);
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
+}
+
+/* Snapshot the privacy state under privacy_mu. Lock order is privacy_mu ->
+   host->mu, so callers that already hold host->mu must call this *before*
+   taking it. Returns whether privacy is active and copies the headless output
+   name into headless_out (empty when inactive or unavailable). */
+bool tr_host_privacy_snapshot(tr_host_t *host, char *headless_out, size_t cap) {
+    if (!host) return false;
+    bool active = false;
+    pthread_mutex_lock(&host->privacy_mu);
+    active = tr_privacy_is_active(&host->privacy);
+    if (headless_out && cap > 0) {
+        snprintf(headless_out, cap, "%s", active ? host->privacy.headless : "");
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+    return active;
 }
 
 /* Restore the physical display once no session and no pending offer remain.
@@ -290,9 +315,12 @@ void tr_host_privacy_maybe_release(tr_host_t *host) {
         bool busy = host_has_active_sessions_locked(host);
         pthread_mutex_unlock(&host->mu);
         if (!busy) {
-            tr_privacy_deactivate(&host->privacy);
-            /* Clean release: clear the crash marker. */
-            host_privacy_marker_write(false);
+            /* Clear the crash marker only on a clean restore; a failure (work
+               still on the headless output) leaves it so the next start
+               retries recovery. */
+            if (tr_privacy_deactivate(&host->privacy) == 0) {
+                host_privacy_marker_write(false);
+            }
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
@@ -620,8 +648,11 @@ int tr_host_start(tr_host_t *host) {
         char mpath[PATH_MAX];
         if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
             tr_privacy_marker_present(mpath)) {
-            tr_privacy_recover(&host->privacy, host->vdisp.name);
-            tr_privacy_marker_set(mpath, false);
+            /* Clear the marker only when recovery fully restored the display;
+               otherwise keep it so a later start retries. */
+            if (tr_privacy_recover(&host->privacy, host->vdisp.name) == 0) {
+                tr_privacy_marker_set(mpath, false);
+            }
         }
     }
 
@@ -629,7 +660,7 @@ int tr_host_start(tr_host_t *host) {
         tr_display_t d[4];
         if (tr_capture_list_displays(d, 4) <= 0) {
             char name[64] = {0};
-            if (tr_capture_ensure_headless(1920, 1080, 60, 1.0f,
+            if (tr_capture_ensure_headless(NULL, 1920, 1080, 60, 1.0f,
                                            name, sizeof(name), NULL) == 0) {
                 tr_vdisp_record_startup(&host->vdisp, name);
             }
@@ -763,11 +794,12 @@ void tr_host_stop(tr_host_t *host) {
 
     /* Restore the physical display on clean shutdown; the reaper (the normal
        release path) is already stopped by this point. Clear the crash marker so
-       this clean exit is not misread as a crash on next start. */
+       this clean exit is not misread as a crash on next start — but only when
+       the restore actually succeeded; a failure leaves it for recovery. */
     pthread_mutex_lock(&host->privacy_mu);
-    tr_privacy_deactivate(&host->privacy);
+    int restore_rc = tr_privacy_deactivate(&host->privacy);
     pthread_mutex_unlock(&host->privacy_mu);
-    host_privacy_marker_write(false);
+    if (restore_rc == 0) host_privacy_marker_write(false);
 
     if (host->vdisp.name[0]) {
         tr_capture_remove_headless(host->vdisp.name);

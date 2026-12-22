@@ -1,6 +1,7 @@
 /* Opaque privacy cover on a physical output: a fullscreen, pass-through
- * zwlr-layer-shell surface on the TOP layer painted a solid dark fill. See
- * tr_privacy_surface.h for the contract.
+ * zwlr-layer-shell surface on the OVERLAY layer painted a solid dark fill. See
+ * tr_privacy_surface.h for the contract. OVERLAY (not TOP) so a bar/shell
+ * restart that remaps its own TOP-layer surfaces cannot re-expose a strip.
  *
  * The cover owns its own Wayland connection, kept open for the duration of the
  * remote session and torn down by tr_privacy_surface_clear(). There is no event
@@ -325,7 +326,7 @@ int tr_privacy_surface_draw(const char *monitor) {
     }
 
     g_ps.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-        g_ps.layer_shell, g_ps.surface, out, ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+        g_ps.layer_shell, g_ps.surface, out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
         TR_PRIVACY_SURFACE_NS);
     if (!g_ps.layer_surface) goto done;
     zwlr_layer_surface_v1_add_listener(g_ps.layer_surface, &g_ls_listener, NULL);

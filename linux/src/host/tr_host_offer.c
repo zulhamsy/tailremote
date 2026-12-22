@@ -264,7 +264,15 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
        capture targets it — otherwise the first session would capture (and
        stream) the now-empty physical output. */
     tr_host_privacy_maybe_activate(host);
-    display_id = tr_privacy_effective_display(&host->privacy, display_id);
+    /* Snapshot privacy under privacy_mu (the reaper may release concurrently)
+       and make it authoritative: a physical display request is redirected to
+       the headless output before the existence check and before capture targets
+       it. */
+    char privacy_headless[64] = {0};
+    if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
+        privacy_headless[0]) {
+        display_id = privacy_headless;
+    }
 
     /* Verify display exists */
     tr_display_t displays[TR_MAX_DISPLAYS];
@@ -353,6 +361,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     if (!s->rtc) {
         tr_host_teardown_session_resources(s);
         release_pending_offer(host, offer_id);
+        tr_host_privacy_maybe_release(host);
         tr_json_free(body);
         tailhttp_send_error(conn, 500, "TailRTC initialization failed", NULL, false);
         return;
@@ -378,6 +387,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         pthread_mutex_unlock(&host->mu);
         tr_host_teardown_session_resources(s);
         release_pending_offer(host, offer_id);
+        tr_host_privacy_maybe_release(host);
         tailhttp_send_error(conn, 400, "SDP offer negotiation failed", NULL, false);
         return;
     }
@@ -400,6 +410,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         pthread_mutex_unlock(&host->mu);
         tr_host_teardown_session_resources(s);
         release_pending_offer(host, offer_id);
+        tr_host_privacy_maybe_release(host);
         tailhttp_send_error(conn, 500, "Screen capture failed to start", NULL, false);
         return;
     }
@@ -472,10 +483,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         }
         tr_host_teardown_session_resources(displaced[i]);
     }
+    if (displaced_count > 0) tr_host_privacy_maybe_release(host);
     if (need_wake) tr_host_wake_reaper(host);
 
     if (!published) {
         tr_host_teardown_session_resources(s);
+        tr_host_privacy_maybe_release(host);
         if (direct_revoked) {
             tailhttp_send_error(conn, 401, "Direct Network token revoked", NULL, false);
         } else if (offer_invalidated) {

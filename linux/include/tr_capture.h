@@ -66,9 +66,11 @@ bool tr_capture_supports_virtual_display(void);
 /* Enumerate Hyprland / Sway / Wayland outputs. Returns count written (<= max_out), or < 0 on error. */
 int tr_capture_list_displays(tr_display_t *out, int max_out);
 
-/* Create or resize a headless compositor output (Hyprland "TAILREMOTE" or Sway "HEADLESS-*").
- * Returns 0 on success. If out_created is non-NULL, sets *out_created when newly created. */
-int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+/* Create or resize a headless compositor output. `name` (may be NULL/empty)
+ * selects the Hyprland output name, defaulting to "TAILREMOTE"; Sway/portal
+ * ignore it and use their own discovery. Returns 0 on success. If out_created is
+ * non-NULL, sets *out_created when newly created. */
+int tr_capture_ensure_headless(const char *name, int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap, bool *out_created);
 
 /* Remove a previously created headless compositor output. Returns 0 on success. */

@@ -408,7 +408,7 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
     return n;
 }
 
-int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+int tr_capture_ensure_headless(const char *name, int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap, bool *out_created) {
     if (out_created) *out_created = false;
     if (width <= 0)  width = 1920;
@@ -428,7 +428,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
         return -1;
     }
 
-    const char *mon_name = "TAILREMOTE";
+    const char *mon_name = (name && name[0]) ? name : "TAILREMOTE";
     tr_display_t list[TR_MAX_OUTPUTS];
     int n = list_displays_hypr(list, TR_MAX_OUTPUTS);
     if (n < 0) {
@@ -443,9 +443,9 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     }
 
     if (!exists) {
-        char *create_argv[] = {"hyprctl", "output", "create", "headless", "TAILREMOTE", NULL};
+        char *create_argv[] = {"hyprctl", "output", "create", "headless", (char *)mon_name, NULL};
         if (tr_hypr_run(create_argv, NULL, NULL) != 0) {
-            fprintf(stderr, "[capture] hyprctl output create headless TAILREMOTE failed\n");
+            fprintf(stderr, "[capture] hyprctl output create headless %s failed\n", mon_name);
             return -1;
         }
     }

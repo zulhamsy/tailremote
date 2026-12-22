@@ -7,11 +7,11 @@
 #include "panel/tr_privacy_surface.h"
 #include "tr_capture.h"
 
-/* Adapt tr_capture_ensure_headless (which reports whether it created the output
-   via an out-param) to the controller's simpler 6-arg signature. */
-static int ops_ensure_headless(int w, int h, int fps, float scale, char *out_name, size_t out_cap) {
-    bool created = false;
-    return tr_capture_ensure_headless(w, h, fps, scale, out_name, out_cap, &created);
+/* Forward the controller's desired output name (distinct from the host's own
+   capture headless) and its created flag to the capture layer. */
+static int ops_ensure_headless(const char *name, int w, int h, int fps, float scale,
+                               char *out_name, size_t out_cap, bool *out_created) {
+    return tr_capture_ensure_headless(name, w, h, fps, scale, out_name, out_cap, out_created);
 }
 
 const tr_privacy_ops_t tr_privacy_hypr_ops = {

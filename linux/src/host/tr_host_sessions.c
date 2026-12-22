@@ -71,6 +71,7 @@ void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
     for (int i = 0; i < close_count; ++i) {
         tr_host_teardown_session_resources(to_close[i]);
     }
+    if (close_count > 0) tr_host_privacy_maybe_release(host);
     if (need_wake) tr_host_wake_reaper(host);
     tailhttp_send_json(conn, 200, active ? "{\"viewing\":true}" : "{\"viewing\":false}",
                       active ? 16 : 17, NULL);
@@ -124,6 +125,7 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         pthread_mutex_unlock(&host->mu);
         tr_host_sync_sleep_inhibit(host);
         tr_host_teardown_session_resources(s);
+        tr_host_privacy_maybe_release(host);
         if (need_wake) tr_host_wake_reaper(host);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);
         return;
@@ -312,6 +314,15 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 400, "Missing displayId", NULL, false);
             return;
         }
+        /* Snapshot privacy under privacy_mu before taking host->mu, and make it
+           authoritative: a physical display requested while privacy is active
+           is redirected to the headless output before it is written to
+           s->display_id or used to recreate capture. */
+        char privacy_headless[64] = {0};
+        if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
+            privacy_headless[0]) {
+            disp_id = privacy_headless;
+        }
         pthread_mutex_lock(&host->mu);
         tr_session_t *s = find_session_locked(host, sid, owner);
         if (!s) {
@@ -327,10 +338,8 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
         /* Privacy is authoritative over the client's display choice: a physical
-           display requested while privacy is active is redirected to the
-           headless output before it is written to s->display_id or used to
-           recreate capture. */
-        disp_id = tr_privacy_effective_display(&host->privacy, disp_id);
+           display requested while privacy is active was redirected to the
+           headless output above, before s->display_id or capture were touched. */
         int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
         bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
@@ -452,7 +461,8 @@ static void apply_virtual_display_request(tr_host_t *host, tailhttp_conn_t *conn
     char out_name[64] = {0};
     bool created = false;
     pthread_mutex_lock(&host->vdisp_mu);
-    if (tr_capture_ensure_headless(pw, ph, 60, scale, out_name, sizeof(out_name), &created) != 0) {
+    if (tr_capture_ensure_headless(NULL, pw, ph, 60, scale, out_name, sizeof(out_name),
+                                   &created) != 0) {
         pthread_mutex_unlock(&host->vdisp_mu);
         tailhttp_send_error(conn, err_status, err_msg, NULL, false);
         return;
@@ -504,6 +514,14 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
         const char *id = req->path + 14;
         if (!id[0] || strchr(id, '/') != NULL) {
             tailhttp_send_error(conn, 404, "Virtual display not found.", NULL, false);
+            return;
+        }
+        /* Privacy owns its headless output while active: refuse to remove it
+           out from under the live session that streams it. */
+        char privacy_headless[64] = {0};
+        if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
+            privacy_headless[0] && strcmp(id, privacy_headless) == 0) {
+            tailhttp_send_error(conn, 409, "Display is in use by privacy.", NULL, false);
             return;
         }
         pthread_mutex_lock(&host->vdisp_mu);

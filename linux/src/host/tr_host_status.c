@@ -69,6 +69,10 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_init(&jb, 2048);
     tr_jb_obj_begin(&jb);
 
+    /* Snapshot privacy under privacy_mu before taking host->mu (lock order is
+       privacy_mu -> host->mu; the reaper may mutate the privacy state). */
+    bool privacy_active = tr_host_privacy_snapshot(host, NULL, 0);
+
     pthread_mutex_lock(&host->mu);
     tr_jb_kv_str(&jb, "name", host->hostname);
     tr_jb_kv_str(&jb, "platform", "linux");
@@ -87,7 +91,6 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "localSettings", local);
 
     tr_jb_kv_arr_begin(&jb, "displays");
-    bool privacy_active = tr_privacy_is_active(&host->privacy);
     for (int i = 0; i < disp_count; ++i) {
         /* Privacy is authoritative over the client's display choice: while
            active, withhold physical outputs so the client can only pick the

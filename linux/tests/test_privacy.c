@@ -12,18 +12,18 @@
 static tr_hypr_mon_t g_mons[4];
 static int g_mon_n;
 
-static tr_hypr_ws_t g_ws[8];
+static tr_hypr_ws_t g_ws[130];
 static int g_ws_n;
 
 /* every move_workspace call, in order: ws id + destination monitor */
-static int g_moved[16];
-static char g_moved_to[16][64];
+static int g_moved[256];
+static char g_moved_to[256][64];
 static int g_moved_n;
 
 static int g_headless_w, g_headless_h, g_headless_fps;
 static float g_headless_scale;
-static const char *g_ensure_name = "TAILREMOTE";
 static int g_ensure_rc;
+static bool g_ensure_created;
 static int g_created;
 static int g_removed;
 static char g_removed_name[64];
@@ -48,13 +48,18 @@ static int fake_list_workspaces(tr_hypr_ws_t *out, int cap) {
     return n;
 }
 
-static int fake_ensure_headless(int w, int h, int fps, float scale, char *out_name, size_t cap) {
-    if (g_ensure_rc != 0) return g_ensure_rc;
+static int fake_ensure_headless(const char *name, int w, int h, int fps, float scale,
+                                char *out_name, size_t cap, bool *out_created) {
+    if (g_ensure_rc != 0) {
+        if (out_created) *out_created = false;
+        return g_ensure_rc;
+    }
     g_headless_w = w;
     g_headless_h = h;
     g_headless_fps = fps;
     g_headless_scale = scale;
-    snprintf(out_name, cap, "%s", g_ensure_name);
+    snprintf(out_name, cap, "%s", (name && name[0]) ? name : TR_PRIVACY_HEADLESS_NAME);
+    if (out_created) *out_created = g_ensure_created;
     g_created++;
     return 0;
 }
@@ -108,8 +113,8 @@ static void reset(void) {
     g_moved_n = 0;
     g_headless_w = g_headless_h = g_headless_fps = 0;
     g_headless_scale = 0;
-    g_ensure_name = "TAILREMOTE";
     g_ensure_rc = 0;
+    g_ensure_created = true;
     g_created = 0;
     g_removed = 0;
     g_removed_name[0] = '\0';
@@ -142,13 +147,14 @@ static void add_ws(int id, const char *monitor) {
 
 /* ---- tests ---------------------------------------------------------------- */
 
-/* activate: headless created at the source mode + scale, workspaces moved and
-   recorded; deactivate moves them back and removes the headless. */
+/* activate: headless created at the source mode + scale under the privacy name,
+   workspaces on every physical monitor moved and recorded; deactivate moves them
+   back and removes the headless. */
 static void test_activate_deactivate(void) {
     reset();
     add_mon("eDP-1", false, 1920, 1080, "1920x1080@144", 5, 4);
     add_ws(2, "eDP-1");
-    add_ws(3, "DP-2"); /* on another physical monitor: must not move */
+    add_ws(3, "DP-2"); /* a second physical monitor: its work must move too */
 
     tr_privacy_t p;
     tr_privacy_init(&p, &fake_ops);
@@ -157,24 +163,44 @@ static void test_activate_deactivate(void) {
     assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
     assert(warn[0] == '\0');
     assert(tr_privacy_is_active(&p));
-    assert(strcmp(p.headless, "TAILREMOTE") == 0);
+    assert(strcmp(p.headless, TR_PRIVACY_HEADLESS_NAME) == 0);
 
-    /* created at the source monitor's mode + scale */
+    /* created at the source monitor's mode + scale, under the distinct name */
     assert(g_created == 1);
     assert(g_headless_w == 1920 && g_headless_h == 1080);
     assert(g_headless_fps == 144);
     assert(g_headless_scale > 1.24f && g_headless_scale < 1.26f);
 
-    /* only the target monitor's workspace moved */
-    assert(g_moved_n == 1 && g_moved[0] == 2);
-    assert(strcmp(g_moved_to[0], "TAILREMOTE") == 0);
+    /* both physical monitors' workspaces moved (no live desktop left) */
+    assert(g_moved_n == 2);
+    assert(g_moved[0] == 2 && strcmp(g_moved_to[0], TR_PRIVACY_HEADLESS_NAME) == 0);
+    assert(g_moved[1] == 3 && strcmp(g_moved_to[1], TR_PRIVACY_HEADLESS_NAME) == 0);
 
-    tr_privacy_deactivate(&p);
+    assert(tr_privacy_deactivate(&p) == 0);
     assert(!tr_privacy_is_active(&p));
     assert(g_removed == 1);
-    /* moved back to its original monitor */
-    assert(g_moved_n == 2 && g_moved[1] == 2);
-    assert(strcmp(g_moved_to[1], "eDP-1") == 0);
+    /* moved back to their original monitors */
+    assert(g_moved_n == 4);
+    assert(g_moved[2] == 2 && strcmp(g_moved_to[2], "eDP-1") == 0);
+    assert(g_moved[3] == 3 && strcmp(g_moved_to[3], "DP-2") == 0);
+}
+
+/* workspaces already on another (host-owned) headless output are left alone. */
+static void test_other_headless_untouched(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(9, "TAILREMOTE"); /* host capture headless: must not move */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_moved_n == 1 && g_moved[0] == 2);
+    assert(strcmp(g_ws[1].monitor, "TAILREMOTE") == 0); /* untouched */
+    tr_privacy_deactivate(&p);
 }
 
 /* activating twice is idempotent: no second headless, no re-move. */
@@ -194,7 +220,7 @@ static void test_activate_idempotent(void) {
     assert(tr_privacy_activate(&p, "eDP-1", warn, sizeof warn) == 0);
     assert(g_created == 1 && g_moved_n == 1); /* unchanged */
 
-    tr_privacy_deactivate(&p);
+    assert(tr_privacy_deactivate(&p) == 0);
     assert(g_removed == 1);
 }
 
@@ -212,9 +238,9 @@ static void test_new_workspace_returns(void) {
     assert(g_moved_n == 1);
 
     /* work created during the session lands on the headless output */
-    add_ws(7, "TAILREMOTE");
+    add_ws(7, TR_PRIVACY_HEADLESS_NAME);
 
-    tr_privacy_deactivate(&p);
+    assert(tr_privacy_deactivate(&p) == 0);
     assert(g_removed == 1);
     /* both the recorded ws (1) and the new one (7) moved back */
     assert(g_moved_n == 3);
@@ -260,10 +286,87 @@ static void test_rollback_move_failure(void) {
     assert(g_removed == 1); /* headless rolled back */
     /* ws 2 moved to headless, then moved back; ws 3 never moved */
     assert(g_moved_n == 2);
-    assert(g_moved[0] == 2 && strcmp(g_moved_to[0], "TAILREMOTE") == 0);
+    assert(g_moved[0] == 2 && strcmp(g_moved_to[0], TR_PRIVACY_HEADLESS_NAME) == 0);
     assert(g_moved[1] == 2 && strcmp(g_moved_to[1], "eDP-1") == 0);
     assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
     assert(strcmp(g_ws[1].monitor, "eDP-1") == 0);
+}
+
+/* more workspaces than TR_PRIVACY_MAX_MOVED: the overflow triggers a rollback
+   of every already-moved workspace and removes the headless output. */
+static void test_move_record_overflow_rollback(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    for (int i = 0; i < TR_PRIVACY_MAX_MOVED + 1; ++i) add_ws(i + 1, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(warn[0] != '\0');
+    assert(g_removed == 1); /* headless rolled back */
+    /* MAX_MOVED forward moves, then MAX_MOVED back */
+    assert(g_moved_n == TR_PRIVACY_MAX_MOVED * 2);
+    for (int i = 0; i < g_ws_n; ++i) assert(strcmp(g_ws[i].monitor, "eDP-1") == 0);
+    assert(p.moved_n == 0);
+}
+
+/* deactivating twice is safe: the second call is a no-op. */
+static void test_double_deactivate(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_removed == 1);
+
+    assert(tr_privacy_deactivate(&p) == 0); /* no-op */
+    assert(g_removed == 1);
+    assert(g_clear_n == 1);
+}
+
+/* the headless output is only removed when these ops actually created it. */
+static void test_ensure_not_created_keeps_output(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    g_ensure_created = false; /* an existing output another subsystem owns */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_removed == 0);
+    assert(tr_privacy_deactivate(&p) == 0);
+    /* the workspace comes back, but the output we do not own is left alone */
+    assert(g_removed == 0);
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+}
+
+/* a workspace that cannot be moved off the headless output must not be lost:
+   deactivate reports failure and keeps the output. */
+static void test_deactivate_keeps_output_on_move_failure(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    g_move_fail_ws = 2; /* the restore move now fails */
+    assert(tr_privacy_deactivate(&p) != 0);
+    assert(g_removed == 0);                              /* output kept */
+    assert(strcmp(g_ws[0].monitor, TR_PRIVACY_HEADLESS_NAME) == 0); /* work preserved */
 }
 
 /* unknown target and no physical monitor are both clean failures. */
@@ -297,9 +400,9 @@ static void test_effective_display(void) {
 
     /* active + headless set: redirected to the headless output */
     p.active = true;
-    snprintf(p.headless, sizeof(p.headless), "%s", "TAILREMOTE");
-    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), "TAILREMOTE") == 0);
-    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), "TAILREMOTE") == 0);
+    snprintf(p.headless, sizeof(p.headless), "%s", TR_PRIVACY_HEADLESS_NAME);
+    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), TR_PRIVACY_HEADLESS_NAME) == 0);
+    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), TR_PRIVACY_HEADLESS_NAME) == 0);
 
     /* active but no headless recorded: requested passes through unchanged */
     p.headless[0] = '\0';
@@ -310,8 +413,8 @@ static void test_effective_display(void) {
 
     /* active with a headless set returns it even for a NULL request */
     p.active = true;
-    snprintf(p.headless, sizeof(p.headless), "%s", "TAILREMOTE");
-    assert(strcmp(tr_privacy_effective_display(&p, NULL), "TAILREMOTE") == 0);
+    snprintf(p.headless, sizeof(p.headless), "%s", TR_PRIVACY_HEADLESS_NAME);
+    assert(strcmp(tr_privacy_effective_display(&p, NULL), TR_PRIVACY_HEADLESS_NAME) == 0);
 }
 
 /* recover with no in-memory history (host restart): discover the headless
@@ -320,15 +423,15 @@ static void test_effective_display(void) {
 static void test_recover_no_history(void) {
     reset();
     add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
-    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
-    add_ws(42, "TAILREMOTE"); /* stranded on the headless output */
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(42, TR_PRIVACY_HEADLESS_NAME); /* stranded on the headless output */
 
     tr_privacy_t p;
     tr_privacy_init(&p, &fake_ops);
     assert(p.moved_n == 0);
     assert(!tr_privacy_is_active(&p));
 
-    tr_privacy_recover(&p, NULL);
+    assert(tr_privacy_recover(&p, NULL) == 0);
 
     assert(!tr_privacy_is_active(&p));
     assert(g_removed == 1); /* headless discovered + removed */
@@ -337,36 +440,66 @@ static void test_recover_no_history(void) {
     assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
 }
 
+/* recover with nothing stranded is a successful no-op that clears the cover. */
+static void test_recover_early_return_clear(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(g_clear_n == 0);
+
+    assert(tr_privacy_recover(&p, NULL) == 0);
+    assert(g_removed == 0);
+    assert(g_moved_n == 0);
+    assert(g_clear_n == 1); /* cover cleared even with no headless found */
+}
+
+/* a failed sweep during recovery reports failure so the marker is kept. */
+static void test_recover_failure_keeps_output(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(42, TR_PRIVACY_HEADLESS_NAME);
+    g_move_fail_ws = 42;
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+
+    assert(tr_privacy_recover(&p, NULL) != 0);
+    assert(g_removed == 0); /* output left in place for a later retry */
+}
+
 /* recover must never remove the caller's own headless output (exclude). */
 static void test_recover_excludes_host_headless(void) {
     reset();
     add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
     add_mon("HOSTHEADLESS", true, 1920, 1080, "1920x1080@60", 1, 1); /* host vdisp */
-    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);   /* privacy */
-    add_ws(5, "TAILREMOTE");
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(5, TR_PRIVACY_HEADLESS_NAME);
     add_ws(6, "HOSTHEADLESS"); /* unrelated work on the host headless */
 
     tr_privacy_t p;
     tr_privacy_init(&p, &fake_ops);
 
-    tr_privacy_recover(&p, "HOSTHEADLESS");
+    assert(tr_privacy_recover(&p, "HOSTHEADLESS") == 0);
 
     /* the privacy headless was chosen and removed, not the host's own */
     assert(g_removed == 1);
-    assert(strcmp(g_removed_name, "TAILREMOTE") == 0);
+    assert(strcmp(g_removed_name, TR_PRIVACY_HEADLESS_NAME) == 0);
     assert(g_moved_n == 1 && g_moved[0] == 5);
     assert(strcmp(g_moved_to[0], "eDP-1") == 0);
     assert(strcmp(g_ws[1].monitor, "HOSTHEADLESS") == 0); /* untouched */
 
-    /* contrast: without an exclusion, the first headless is taken instead */
+    /* the privacy-named output is always preferred for recovery */
     reset();
     add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
     add_mon("HOSTHEADLESS", true, 1920, 1080, "1920x1080@60", 1, 1);
-    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
     tr_privacy_init(&p, &fake_ops);
-    tr_privacy_recover(&p, NULL);
+    assert(tr_privacy_recover(&p, NULL) == 0);
     assert(g_removed == 1);
-    assert(strcmp(g_removed_name, "HOSTHEADLESS") == 0);
+    assert(strcmp(g_removed_name, TR_PRIVACY_HEADLESS_NAME) == 0);
 }
 
 /* the privacy surface is drawn on a successful activate and cleared on
@@ -394,7 +527,7 @@ static void test_surface_draw_clear(void) {
     assert(g_draw_n == 1);
 
     /* deactivate clears exactly once */
-    tr_privacy_deactivate(&p);
+    assert(tr_privacy_deactivate(&p) == 0);
     assert(g_clear_n == 1);
     assert(g_draw_n == 1);
 
@@ -403,7 +536,7 @@ static void test_surface_draw_clear(void) {
     assert(g_draw_n == 2 && g_clear_n == 1);
 
     /* host-restart recovery clears the surface too */
-    tr_privacy_recover(&p, NULL);
+    assert(tr_privacy_recover(&p, NULL) == 0);
     assert(g_clear_n == 2);
 }
 
@@ -451,13 +584,20 @@ static void test_marker(void) {
 int main(void) {
     test_marker();
     test_activate_deactivate();
+    test_other_headless_untouched();
     test_activate_idempotent();
     test_new_workspace_returns();
     test_rollback_ensure_failure();
     test_rollback_move_failure();
+    test_move_record_overflow_rollback();
+    test_double_deactivate();
+    test_ensure_not_created_keeps_output();
+    test_deactivate_keeps_output_on_move_failure();
     test_bad_targets();
     test_effective_display();
     test_recover_no_history();
+    test_recover_early_return_clear();
+    test_recover_failure_keeps_output();
     test_recover_excludes_host_headless();
     test_surface_draw_clear();
     test_surface_not_drawn_on_failure();

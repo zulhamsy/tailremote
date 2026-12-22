@@ -191,7 +191,11 @@ static inline bool is_headless_display_id(const char *display_id) {
     if (!display_id || !display_id[0]) {
         return false;
     }
+    /* "TAILREMOTE" is the capture headless; "TAILREMOTE-PRIV" is the privacy
+       output (mirrors TR_PRIVACY_HEADLESS_NAME in host/tr_privacy.h — kept as a
+       literal so the capture layer does not depend on the host headers). */
     return strcmp(display_id, "TAILREMOTE") == 0 ||
+           strncmp(display_id, "TAILREMOTE-PRIV", 15) == 0 ||
            tr_capture_sway_is_owned_headless(display_id);
 }
 

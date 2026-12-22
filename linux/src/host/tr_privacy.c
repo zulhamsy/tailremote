@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Workspace snapshot buffer for activation/sweep. Deliberately larger than
+   TR_PRIVACY_MAX_MOVED so the move-record overflow path below is reachable and
+   tested rather than dead code. */
+#define TR_PRIVACY_MAX_WS 128
+
 static void set_warn(char *warn, size_t cap, const char *msg) {
     if (warn && cap > 0) {
         snprintf(warn, cap, "%s", msg ? msg : "privacy activation failed");
@@ -22,13 +27,28 @@ static int refresh_from_mode(const char *mode) {
     return r > 0 ? r : 60;
 }
 
-/* Move every workspace this activation recorded back to where it came from. */
-static void undo_moves(tr_privacy_t *p) {
-    if (!p->ops || !p->ops->move_workspace) return;
+/* Move every workspace this activation recorded back to where it came from.
+   Returns the number of moves that failed. */
+static int undo_moves(tr_privacy_t *p) {
+    if (!p->ops || !p->ops->move_workspace) return 0;
+    int fails = 0;
     for (int i = 0; i < p->moved_n; ++i) {
-        p->ops->move_workspace(p->moved[i].ws, p->moved[i].from);
+        if (p->ops->move_workspace(p->moved[i].ws, p->moved[i].from) != 0) fails++;
     }
     p->moved_n = 0;
+    return fails;
+}
+
+/* True when `name` is a headless output: the privacy output, or any monitor the
+   compositor reports as headless (e.g. the host's own capture headless). Used to
+   avoid moving workspaces that already live on a virtual output. */
+static bool monitor_is_headless(const tr_hypr_mon_t *mons, int mn, const char *name) {
+    if (!name || !name[0]) return false;
+    if (strcmp(name, TR_PRIVACY_HEADLESS_NAME) == 0) return true;
+    for (int i = 0; i < mn; ++i) {
+        if (mons[i].headless && strcmp(mons[i].name, name) == 0) return true;
+    }
+    return false;
 }
 
 /* Fill out with the first monitor matching headless (true/false) from the
@@ -47,14 +67,33 @@ static bool find_monitor(tr_privacy_t *p, bool headless, const char *exclude, ch
     return false;
 }
 
+/* Fill out with the monitor named exactly `want`, skipping `exclude`. Recovery
+   prefers this so a stranded privacy output is targeted precisely. */
+static bool find_monitor_named(tr_privacy_t *p, const char *want, const char *exclude,
+                               char *out, size_t cap) {
+    if (!p->ops || !p->ops->list_monitors || !want || !want[0]) return false;
+    tr_hypr_mon_t mons[64];
+    int n = p->ops->list_monitors(mons, 64);
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(mons[i].name, want) != 0) continue;
+        if (exclude && exclude[0] && strcmp(mons[i].name, exclude) == 0) continue;
+        snprintf(out, cap, "%s", mons[i].name);
+        return true;
+    }
+    return false;
+}
+
 /* Move every workspace currently on `headless` back to its recorded monitor
-   (fallback when unknown). Shared by deactivate and recover. */
-static void sweep_off_headless(tr_privacy_t *p, const char *headless, const char *fallback) {
-    if (!headless || !headless[0]) return;
-    if (!p->ops || !p->ops->list_workspaces || !p->ops->move_workspace) return;
-    tr_hypr_ws_t ws[64];
-    int wn = p->ops->list_workspaces(ws, 64);
-    if (wn <= 0) return;
+   (fallback when unknown). Shared by deactivate and recover. Returns the number
+   of workspaces that could not be moved back (so the caller can refuse to
+   destroy an output that still holds user work). */
+static int sweep_off_headless(tr_privacy_t *p, const char *headless, const char *fallback) {
+    if (!headless || !headless[0]) return 0;
+    if (!p->ops || !p->ops->list_workspaces || !p->ops->move_workspace) return 0;
+    tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
+    int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
+    if (wn <= 0) return 0;
+    int fails = 0;
     for (int i = 0; i < wn; ++i) {
         if (strcmp(ws[i].monitor, headless) != 0) continue;
         const char *dest = fallback;
@@ -64,8 +103,10 @@ static void sweep_off_headless(tr_privacy_t *p, const char *headless, const char
                 break;
             }
         }
-        if (dest) p->ops->move_workspace(ws[i].id, dest);
+        if (dest && p->ops->move_workspace(ws[i].id, dest) == 0) continue;
+        fails++;
     }
+    return fails;
 }
 
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops) {
@@ -142,38 +183,46 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
                                         : 1.0f;
 
     char headless[64] = {0};
-    if (p->ops->ensure_headless(target->width, target->height, fps, scale, headless,
-                                sizeof(headless)) != 0) {
+    bool created = false;
+    if (p->ops->ensure_headless(TR_PRIVACY_HEADLESS_NAME, target->width, target->height, fps,
+                                scale, headless, sizeof(headless), &created) != 0) {
         set_warn(warn, warn_cap, "could not create headless output");
         return -1;
     }
     snprintf(p->headless, sizeof(p->headless), "%s", headless);
     snprintf(p->target, sizeof(p->target), "%s", monitor);
     p->moved_n = 0;
+    p->headless_created = created;
 
-    tr_hypr_ws_t ws[64];
-    int wn = p->ops->list_workspaces(ws, 64);
+    tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
+    int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
     if (wn < 0) {
-        if (p->ops->remove_headless) p->ops->remove_headless(p->headless);
+        if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
         p->headless[0] = '\0';
+        p->headless_created = false;
         p->target[0] = '\0';
         set_warn(warn, warn_cap, "could not list workspaces");
         return -1;
     }
 
+    /* Move workspaces off *every* non-headless monitor, not just the target, so
+       no physical output keeps showing live work while a remote session is
+       active. Each move records its origin for an exact restore. */
     for (int i = 0; i < wn; ++i) {
-        if (strcmp(ws[i].monitor, monitor) != 0) continue;
+        if (strcmp(ws[i].monitor, p->headless) == 0) continue; /* already on ours */
+        if (monitor_is_headless(mons, mn, ws[i].monitor)) continue; /* another headless */
         if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
             p->ops->move_workspace(ws[i].id, p->headless) != 0) {
             undo_moves(p);
-            if (p->ops->remove_headless) p->ops->remove_headless(p->headless);
+            if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
             p->headless[0] = '\0';
+            p->headless_created = false;
             p->target[0] = '\0';
             set_warn(warn, warn_cap, "could not move a workspace to the headless output");
             return -1;
         }
         p->moved[p->moved_n].ws = ws[i].id;
-        snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", monitor);
+        snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", ws[i].monitor);
         p->moved_n++;
     }
 
@@ -211,43 +260,65 @@ int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap) {
     return -1;
 }
 
-void tr_privacy_deactivate(tr_privacy_t *p) {
-    if (!p || !p->active || !p->ops) return;
+int tr_privacy_deactivate(tr_privacy_t *p) {
+    if (!p || !p->active || !p->ops) return 0;
     const char *fallback = p->target[0] ? p->target : NULL;
 
-    sweep_off_headless(p, p->headless, fallback);
-    if (p->ops->remove_headless && p->headless[0]) {
-        p->ops->remove_headless(p->headless);
+    int fails = sweep_off_headless(p, p->headless, fallback);
+    int rc = 0;
+    if (fails > 0) {
+        /* Do not destroy the output: user work still sits on it. Leave it for a
+           later recovery and report the failure to the caller. */
+        rc = -1;
+    } else if (p->headless_created && p->ops->remove_headless && p->headless[0]) {
+        if (p->ops->remove_headless(p->headless) != 0) rc = -1;
     }
 
     if (p->ops->clear_surface) p->ops->clear_surface();
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';
+    p->headless_created = false;
     p->target[0] = '\0';
+    return rc;
 }
 
-void tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
-    if (!p || !p->ops) return;
+int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
+    if (!p || !p->ops) return 0;
 
     char headless[64];
     snprintf(headless, sizeof(headless), "%s", p->headless);
-    if (!headless[0] && !find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
-        if (p->ops->clear_surface) p->ops->clear_surface();
-        p->active = false;
-        return; /* no headless output to recover from */
+    bool ours = p->headless_created; /* in-memory ownership; false after a restart */
+    if (!headless[0]) {
+        if (find_monitor_named(p, TR_PRIVACY_HEADLESS_NAME, exclude_name, headless,
+                               sizeof(headless))) {
+            ours = true; /* the privacy-named output is ours */
+        } else if (find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
+            ours = true; /* marker present: the stranded output is ours */
+        } else {
+            if (p->ops->clear_surface) p->ops->clear_surface();
+            p->active = false;
+            return 0; /* nothing stranded: safe to clear the marker */
+        }
     }
 
     char fallback[64];
     snprintf(fallback, sizeof(fallback), "%s", p->target);
     if (!fallback[0]) find_monitor(p, false, exclude_name, fallback, sizeof(fallback));
 
-    sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
-    if (p->ops->remove_headless) p->ops->remove_headless(headless);
+    int fails = sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
+    int rc = 0;
+    if (fails > 0) {
+        rc = -1; /* leave the output and the marker: a later start retries */
+    } else if (ours && p->ops->remove_headless) {
+        if (p->ops->remove_headless(headless) != 0) rc = -1;
+    }
 
     if (p->ops->clear_surface) p->ops->clear_surface();
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';
+    p->headless_created = false;
     p->target[0] = '\0';
+    return rc;
 }

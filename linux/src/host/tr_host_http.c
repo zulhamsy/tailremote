@@ -300,7 +300,11 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     for (int i = 0; i < close_count; ++i) {
         tr_host_teardown_session_resources(to_close[i]);
     }
-    if (need_wake) tr_host_wake_reaper(host);
+    /* Wake the reaper promptly so privacy's last-session release does not wait
+       for its next periodic tick (the reaper calls tr_host_privacy_maybe_release).
+       tr_host_http.c cannot call that helper directly: some focused test targets
+       link it without tr_host.c. */
+    if (need_wake || close_count > 0) tr_host_wake_reaper(host);
     if (to_stop) {
         tailhttp_stop(to_stop);
         tailhttp_destroy(to_stop);

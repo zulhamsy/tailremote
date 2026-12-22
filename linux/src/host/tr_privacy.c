@@ -177,6 +177,10 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         p->moved_n++;
     }
 
+    if (p->ops->draw_surface) {
+        /* Best-effort: a failed cover must not fail activation. */
+        (void)p->ops->draw_surface(monitor);
+    }
     p->active = true;
     return 0;
 }
@@ -216,6 +220,7 @@ void tr_privacy_deactivate(tr_privacy_t *p) {
         p->ops->remove_headless(p->headless);
     }
 
+    if (p->ops->clear_surface) p->ops->clear_surface();
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';
@@ -228,6 +233,7 @@ void tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     char headless[64];
     snprintf(headless, sizeof(headless), "%s", p->headless);
     if (!headless[0] && !find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
+        if (p->ops->clear_surface) p->ops->clear_surface();
         p->active = false;
         return; /* no headless output to recover from */
     }
@@ -239,6 +245,7 @@ void tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
     if (p->ops->remove_headless) p->ops->remove_headless(headless);
 
+    if (p->ops->clear_surface) p->ops->clear_surface();
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';

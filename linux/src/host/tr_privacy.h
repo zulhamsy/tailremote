@@ -18,6 +18,11 @@ typedef struct {
     int (*ensure_headless)(int w, int h, int fps, float scale, char *out_name, size_t out_cap);
     int (*remove_headless)(const char *name);
     int (*move_workspace)(int ws, const char *mon);
+    /* Task 7: cover the physical output while privacy is active. draw is
+       best-effort (a non-zero return is logged/ignored by the caller and never
+       fails activation); clear is idempotent. */
+    int (*draw_surface)(const char *monitor);
+    void (*clear_surface)(void);
 } tr_privacy_ops_t;
 
 /* Production ops backed by tr_hypr + tr_capture. Declared here so the host can

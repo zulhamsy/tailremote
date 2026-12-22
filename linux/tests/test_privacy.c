@@ -31,6 +31,11 @@ static char g_removed_name[64];
 static int g_move_fail_ws = -1; /* make moving this workspace fail */
 static int g_move_rc_all;       /* non-zero makes every move fail */
 
+/* privacy-surface ops: how often draw/clear ran and the last monitor drawn */
+static int g_draw_n;
+static int g_clear_n;
+static char g_draw_mon[64];
+
 static int fake_list_monitors(tr_hypr_mon_t *out, int cap) {
     int n = g_mon_n < cap ? g_mon_n : cap;
     for (int i = 0; i < n; ++i) out[i] = g_mons[i];
@@ -73,12 +78,24 @@ static int fake_move_workspace(int ws, const char *mon) {
     return 0;
 }
 
+static int fake_draw_surface(const char *monitor) {
+    g_draw_n++;
+    snprintf(g_draw_mon, sizeof(g_draw_mon), "%s", monitor ? monitor : "");
+    return 0;
+}
+
+static void fake_clear_surface(void) {
+    g_clear_n++;
+}
+
 static const tr_privacy_ops_t fake_ops = {
     fake_list_monitors,
     fake_list_workspaces,
     fake_ensure_headless,
     fake_remove_headless,
     fake_move_workspace,
+    fake_draw_surface,
+    fake_clear_surface,
 };
 
 /* ---- helpers -------------------------------------------------------------- */
@@ -98,6 +115,9 @@ static void reset(void) {
     g_removed_name[0] = '\0';
     g_move_fail_ws = -1;
     g_move_rc_all = 0;
+    g_draw_n = 0;
+    g_clear_n = 0;
+    g_draw_mon[0] = '\0';
 }
 
 static void add_mon(const char *name, bool headless, int w, int h, const char *mode, int sn,
@@ -349,6 +369,60 @@ static void test_recover_excludes_host_headless(void) {
     assert(strcmp(g_removed_name, "HOSTHEADLESS") == 0);
 }
 
+/* the privacy surface is drawn on a successful activate and cleared on
+   deactivate / recover. draw is skipped on an idempotent re-activate. */
+static void test_surface_draw_clear(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    /* nothing on screen before activation */
+    assert(g_draw_n == 0 && g_clear_n == 0);
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    /* drawn exactly once, on the hidden physical output */
+    assert(g_draw_n == 1);
+    assert(strcmp(g_draw_mon, "eDP-1") == 0);
+    assert(g_clear_n == 0);
+
+    /* idempotent re-activate does not redraw */
+    assert(tr_privacy_activate(&p, "eDP-1", warn, sizeof warn) == 0);
+    assert(g_draw_n == 1);
+
+    /* deactivate clears exactly once */
+    tr_privacy_deactivate(&p);
+    assert(g_clear_n == 1);
+    assert(g_draw_n == 1);
+
+    /* a fresh activate after deactivate draws again */
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_draw_n == 2 && g_clear_n == 1);
+
+    /* host-restart recovery clears the surface too */
+    tr_privacy_recover(&p, NULL);
+    assert(g_clear_n == 2);
+}
+
+/* a failed activate never draws and never clears. */
+static void test_surface_not_drawn_on_failure(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    g_ensure_rc = -1;
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(g_draw_n == 0 && g_clear_n == 0);
+}
+
 /* marker round-trip on a real directory, plus failure on an unusable path. */
 static void test_marker(void) {
     char tmpl[] = "/tmp/tr_privacy_markerXXXXXX";
@@ -385,6 +459,8 @@ int main(void) {
     test_effective_display();
     test_recover_no_history();
     test_recover_excludes_host_headless();
+    test_surface_draw_clear();
+    test_surface_not_drawn_on_failure();
     puts("ok");
     return 0;
 }

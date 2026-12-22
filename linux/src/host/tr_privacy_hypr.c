@@ -4,6 +4,7 @@
    and can link into test_privacy. See tr_privacy.h. */
 #include "tr_privacy.h"
 
+#include "panel/tr_privacy_surface.h"
 #include "tr_capture.h"
 
 /* Adapt tr_capture_ensure_headless (which reports whether it created the output
@@ -19,4 +20,6 @@ const tr_privacy_ops_t tr_privacy_hypr_ops = {
     ops_ensure_headless,
     tr_capture_remove_headless,
     tr_hypr_move_workspace,
+    tr_privacy_surface_draw,
+    tr_privacy_surface_clear,
 };

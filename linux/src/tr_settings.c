@@ -285,10 +285,18 @@ static bool parse_share_tab_from_doc(const tr_jv_t *root) {
     return (tab && strcmp(tab, "direct") == 0);
 }
 
+static bool parse_privacy_hide_physical_from_doc(const tr_jv_t *root) {
+    if (!root) return false;
+    const tr_jv_t *v = tr_jv_get(root, "privacyHidePhysical");
+    if (v && v->type == TR_JV_BOOL) return v->u.b;
+    return false;
+}
+
 static bool write_settings_state_locked(const char *path,
                                         const tr_direct_settings_t *dn,
                                         bool write_direct,
-                                        bool share_tab_direct) {
+                                        bool share_tab_direct,
+                                        bool privacy_hide_physical) {
     tr_jb_t jb;
     tr_jb_init(&jb, 256);
     tr_jb_obj_begin(&jb);
@@ -300,6 +308,7 @@ static bool write_settings_state_locked(const char *path,
         tr_jb_obj_end(&jb);
     }
     tr_jb_kv_str(&jb, "shareTab", share_tab_direct ? "direct" : "tailscale");
+    tr_jb_kv_bool(&jb, "privacyHidePhysical", privacy_hide_physical);
     tr_jb_obj_end(&jb);
 
     size_t len = 0;
@@ -332,8 +341,10 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     if (lock_fd < 0) return false;
     tr_jv_t *root = read_settings_doc();
     bool share_tab_direct = parse_share_tab_from_doc(root);
+    bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     tr_json_free(root);
-    bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct);
+    bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct,
+                                          privacy_hide_physical);
     tr_settings_lock_release(lock_fd);
     return ok;
 }
@@ -463,8 +474,32 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct) {
     tr_jv_t *root = read_settings_doc();
     tr_direct_settings_t dn;
     parse_direct_from_doc(root, &dn);
+    bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     tr_json_free(root);
-    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct,
+                                          privacy_hide_physical);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_load_privacy_hide_physical(void) {
+    tr_jv_t *root = read_settings_doc();
+    bool on = parse_privacy_hide_physical_from_doc(root);
+    tr_json_free(root);
+    return on;
+}
+
+bool tr_settings_save_privacy_hide_physical(bool on) {
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_direct_settings_t dn;
+    parse_direct_from_doc(root, &dn);
+    bool share_tab_direct = parse_share_tab_from_doc(root);
+    tr_json_free(root);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct, on);
     tr_settings_lock_release(lock_fd);
     return ok;
 }

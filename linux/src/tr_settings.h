@@ -43,6 +43,9 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg);
 bool tr_settings_load_share_tab_is_direct(void);
 bool tr_settings_save_share_tab_is_direct(bool is_direct);
 
+bool tr_settings_load_privacy_hide_physical(void);
+bool tr_settings_save_privacy_hide_physical(bool on);
+
 #ifdef __cplusplus
 }
 #endif

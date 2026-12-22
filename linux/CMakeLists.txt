@@ -339,6 +339,22 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_local_auth COMMAND test_local_auth)
 
+  add_executable(test_settings_privacy
+    tests/test_settings_privacy.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_settings_privacy PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_settings_privacy PRIVATE _GNU_SOURCE)
+  target_compile_options(test_settings_privacy PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_settings_privacy COMMAND test_settings_privacy)
+
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c
     src/encoder/tr_vaapi_buffers.c

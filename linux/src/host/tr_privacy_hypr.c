@@ -9,6 +9,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /* Forward the controller's desired output name (distinct from the host's own
    capture headless) and its created flag to the capture layer. */
@@ -41,14 +42,31 @@ static int ops_focus_workspace(int ws) {
 }
 
 /* Renumber a workspace, adopting it into another monitor's block (Omarchy
-   per-monitor workspaces). */
+   per-monitor workspaces).
+
+   `hyprctl eval` exits 0 even when the dispatch fails ("ID is taken",
+   "no such workspace"), so success is confirmed by re-reading the workspace
+   list; the retry also absorbs the brief window before Hyprland releases the
+   headless's empty placeholder. */
 static int ops_change_workspace_id(int ws, int new_id) {
+    if (ws == new_id) return 0;
     char expr[192];
     int n = snprintf(expr, sizeof(expr),
                      "hl.dispatch(hl.dsp.workspace.change_id({ workspace = tostring(%d), id = %d }))",
                      ws, new_id);
     if (n <= 0 || (size_t)n >= sizeof(expr)) return -1;
-    return tr_hypr_run_eval(expr, NULL, NULL);
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        (void)tr_hypr_run_eval(expr, NULL, NULL);
+        tr_hypr_ws_t list[128];
+        int wn = tr_hypr_list_workspaces(list, 128);
+        for (int i = 0; i < wn; ++i) {
+            if (list[i].id == new_id) return 0;
+        }
+        struct timespec ts = { 0, 60 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    return -1;
 }
 
 const tr_privacy_ops_t tr_privacy_hypr_ops = {

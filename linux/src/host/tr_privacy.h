@@ -1,0 +1,58 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "tr_hypr.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Injected operations, mirroring the real tr_hypr / tr_capture calls so the
+   controller's state machine is testable without a compositor. Task 7 grows
+   this with the privacy-surface draw/clear ops. */
+typedef struct {
+    int (*list_monitors)(tr_hypr_mon_t *out, int cap);
+    int (*list_workspaces)(tr_hypr_ws_t *out, int cap);
+    int (*ensure_headless)(int w, int h, int fps, float scale, char *out_name, size_t out_cap);
+    int (*remove_headless)(const char *name);
+    int (*move_workspace)(int ws, const char *mon);
+} tr_privacy_ops_t;
+
+#define TR_PRIVACY_MAX_MOVED 64
+
+typedef struct tr_privacy {
+    bool active;
+    char headless[64];
+    char target[64]; /* physical monitor hidden while active */
+    struct {
+        int ws;
+        char from[64];
+    } moved[TR_PRIVACY_MAX_MOVED];
+    int moved_n;
+    const tr_privacy_ops_t *ops;
+} tr_privacy_t;
+
+/* Zero the controller and bind it to ops (ops is borrowed, not copied). */
+void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops);
+
+/* Hide monitor's workspaces behind a headless output created at the monitor's
+   current mode + scale. Idempotent while active. On failure rolls back any
+   partial change, sets a human-readable warn, and returns non-zero with
+   active == false. */
+int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t warn_cap);
+
+/* Activate using the first non-headless monitor. */
+int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap);
+
+/* Move everything currently on the headless output back (recorded monitor, or
+   the physical target for work created during the session) and remove the
+   headless output. No-op when inactive. */
+void tr_privacy_deactivate(tr_privacy_t *p);
+
+bool tr_privacy_is_active(const tr_privacy_t *p);
+
+#ifdef __cplusplus
+}
+#endif

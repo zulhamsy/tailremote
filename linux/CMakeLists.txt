@@ -134,6 +134,7 @@ set(TR_LINUX_SOURCES
   ${TR_WOL_SOURCES}
   src/mdns/tr_mdns.c
   src/host/tr_host.c
+  src/host/tr_privacy.c
   src/host/tr_host_http.c
   src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c
@@ -374,6 +375,18 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_hypr_parse PRIVATE dl m)
   add_test(NAME test_hypr_parse COMMAND test_hypr_parse)
+
+  add_executable(test_privacy
+    tests/test_privacy.c
+    src/host/tr_privacy.c
+  )
+  target_include_directories(test_privacy PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_privacy PRIVATE _GNU_SOURCE)
+  target_compile_options(test_privacy PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_privacy COMMAND test_privacy)
 
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c

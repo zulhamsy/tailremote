@@ -1,0 +1,273 @@
+/* Contract tests for the tr_privacy controller, driven by in-file fake ops. */
+#include "host/tr_privacy.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+/* ---- fake compositor state ------------------------------------------------ */
+
+static tr_hypr_mon_t g_mons[4];
+static int g_mon_n;
+
+static tr_hypr_ws_t g_ws[8];
+static int g_ws_n;
+
+/* every move_workspace call, in order: ws id + destination monitor */
+static int g_moved[16];
+static char g_moved_to[16][64];
+static int g_moved_n;
+
+static int g_headless_w, g_headless_h, g_headless_fps;
+static float g_headless_scale;
+static const char *g_ensure_name = "TAILREMOTE";
+static int g_ensure_rc;
+static int g_created;
+static int g_removed;
+
+static int g_move_fail_ws = -1; /* make moving this workspace fail */
+static int g_move_rc_all;       /* non-zero makes every move fail */
+
+static int fake_list_monitors(tr_hypr_mon_t *out, int cap) {
+    int n = g_mon_n < cap ? g_mon_n : cap;
+    for (int i = 0; i < n; ++i) out[i] = g_mons[i];
+    return n;
+}
+
+static int fake_list_workspaces(tr_hypr_ws_t *out, int cap) {
+    int n = g_ws_n < cap ? g_ws_n : cap;
+    for (int i = 0; i < n; ++i) out[i] = g_ws[i];
+    return n;
+}
+
+static int fake_ensure_headless(int w, int h, int fps, float scale, char *out_name, size_t cap) {
+    if (g_ensure_rc != 0) return g_ensure_rc;
+    g_headless_w = w;
+    g_headless_h = h;
+    g_headless_fps = fps;
+    g_headless_scale = scale;
+    snprintf(out_name, cap, "%s", g_ensure_name);
+    g_created++;
+    return 0;
+}
+
+static int fake_remove_headless(const char *name) {
+    (void)name;
+    g_removed++;
+    return 0;
+}
+
+static int fake_move_workspace(int ws, const char *mon) {
+    if (g_move_rc_all != 0) return g_move_rc_all;
+    if (ws == g_move_fail_ws) return -1;
+    g_moved[g_moved_n] = ws;
+    snprintf(g_moved_to[g_moved_n], sizeof(g_moved_to[0]), "%s", mon);
+    g_moved_n++;
+    /* reflect the move so list_workspaces reports the new home */
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == ws) snprintf(g_ws[i].monitor, sizeof(g_ws[i].monitor), "%s", mon);
+    }
+    return 0;
+}
+
+static const tr_privacy_ops_t fake_ops = {
+    fake_list_monitors,
+    fake_list_workspaces,
+    fake_ensure_headless,
+    fake_remove_headless,
+    fake_move_workspace,
+};
+
+/* ---- helpers -------------------------------------------------------------- */
+
+static void reset(void) {
+    memset(g_mons, 0, sizeof(g_mons));
+    g_mon_n = 0;
+    memset(g_ws, 0, sizeof(g_ws));
+    g_ws_n = 0;
+    g_moved_n = 0;
+    g_headless_w = g_headless_h = g_headless_fps = 0;
+    g_headless_scale = 0;
+    g_ensure_name = "TAILREMOTE";
+    g_ensure_rc = 0;
+    g_created = 0;
+    g_removed = 0;
+    g_move_fail_ws = -1;
+    g_move_rc_all = 0;
+}
+
+static void add_mon(const char *name, bool headless, int w, int h, const char *mode, int sn,
+                    int sd) {
+    tr_hypr_mon_t *m = &g_mons[g_mon_n++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->name, sizeof(m->name), "%s", name);
+    m->headless = headless;
+    m->width = w;
+    m->height = h;
+    snprintf(m->mode, sizeof(m->mode), "%s", mode);
+    m->scale_num = sn;
+    m->scale_den = sd;
+}
+
+static void add_ws(int id, const char *monitor) {
+    tr_hypr_ws_t *w = &g_ws[g_ws_n++];
+    memset(w, 0, sizeof(*w));
+    w->id = id;
+    snprintf(w->monitor, sizeof(w->monitor), "%s", monitor);
+}
+
+/* ---- tests ---------------------------------------------------------------- */
+
+/* activate: headless created at the source mode + scale, workspaces moved and
+   recorded; deactivate moves them back and removes the headless. */
+static void test_activate_deactivate(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@144", 5, 4);
+    add_ws(2, "eDP-1");
+    add_ws(3, "DP-2"); /* on another physical monitor: must not move */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(warn[0] == '\0');
+    assert(tr_privacy_is_active(&p));
+    assert(strcmp(p.headless, "TAILREMOTE") == 0);
+
+    /* created at the source monitor's mode + scale */
+    assert(g_created == 1);
+    assert(g_headless_w == 1920 && g_headless_h == 1080);
+    assert(g_headless_fps == 144);
+    assert(g_headless_scale > 1.24f && g_headless_scale < 1.26f);
+
+    /* only the target monitor's workspace moved */
+    assert(g_moved_n == 1 && g_moved[0] == 2);
+    assert(strcmp(g_moved_to[0], "TAILREMOTE") == 0);
+
+    tr_privacy_deactivate(&p);
+    assert(!tr_privacy_is_active(&p));
+    assert(g_removed == 1);
+    /* moved back to its original monitor */
+    assert(g_moved_n == 2 && g_moved[1] == 2);
+    assert(strcmp(g_moved_to[1], "eDP-1") == 0);
+}
+
+/* activating twice is idempotent: no second headless, no re-move. */
+static void test_activate_idempotent(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_created == 1 && g_moved_n == 1);
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_activate(&p, "eDP-1", warn, sizeof warn) == 0);
+    assert(g_created == 1 && g_moved_n == 1); /* unchanged */
+
+    tr_privacy_deactivate(&p);
+    assert(g_removed == 1);
+}
+
+/* a workspace that appears on the headless during the session is moved back. */
+static void test_new_workspace_returns(void) {
+    reset();
+    add_mon("eDP-1", false, 2560, 1440, "2560x1440@120", 1, 1);
+    add_ws(1, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_moved_n == 1);
+
+    /* work created during the session lands on the headless output */
+    add_ws(7, "TAILREMOTE");
+
+    tr_privacy_deactivate(&p);
+    assert(g_removed == 1);
+    /* both the recorded ws (1) and the new one (7) moved back */
+    assert(g_moved_n == 3);
+    assert(g_moved[1] == 1 && strcmp(g_moved_to[1], "eDP-1") == 0);
+    assert(g_moved[2] == 7 && strcmp(g_moved_to[2], "eDP-1") == 0);
+}
+
+/* ensure_headless fails: non-zero, nothing moved/created, inactive, warned. */
+static void test_rollback_ensure_failure(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    g_ensure_rc = -1;
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(warn[0] != '\0');
+    assert(g_moved_n == 0);
+    assert(g_created == 0);
+    assert(g_removed == 0);
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0); /* untouched */
+}
+
+/* a move fails midway: already-moved workspaces are undone, headless removed. */
+static void test_rollback_move_failure(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(3, "eDP-1");
+    g_move_fail_ws = 3;
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(warn[0] != '\0');
+    assert(g_removed == 1); /* headless rolled back */
+    /* ws 2 moved to headless, then moved back; ws 3 never moved */
+    assert(g_moved_n == 2);
+    assert(g_moved[0] == 2 && strcmp(g_moved_to[0], "TAILREMOTE") == 0);
+    assert(g_moved[1] == 2 && strcmp(g_moved_to[1], "eDP-1") == 0);
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+    assert(strcmp(g_ws[1].monitor, "eDP-1") == 0);
+}
+
+/* unknown target and no physical monitor are both clean failures. */
+static void test_bad_targets(void) {
+    reset();
+    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate(&p, "nope", warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p) && warn[0] != '\0');
+
+    warn[0] = '\0';
+    /* only a headless monitor present: no physical target */
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p) && warn[0] != '\0');
+    assert(g_created == 0);
+}
+
+int main(void) {
+    test_activate_deactivate();
+    test_activate_idempotent();
+    test_new_workspace_returns();
+    test_rollback_ensure_failure();
+    test_rollback_move_failure();
+    test_bad_targets();
+    puts("ok");
+    return 0;
+}

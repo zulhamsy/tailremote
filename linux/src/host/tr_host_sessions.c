@@ -326,6 +326,11 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 409, "Video codec changed", NULL, false);
             return;
         }
+        /* Privacy is authoritative over the client's display choice: a physical
+           display requested while privacy is active is redirected to the
+           headless output before it is written to s->display_id or used to
+           recreate capture. */
+        disp_id = tr_privacy_effective_display(&host->privacy, disp_id);
         int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
         bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);

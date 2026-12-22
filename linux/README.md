@@ -46,6 +46,47 @@ May work via standard Wayland protocols, without per-compositor guarantees:
 - **X11 sessions** (Wayland only).
 - Legacy distributions without PipeWire and `xdg-desktop-portal`.
 
+## Physical display privacy (Hyprland)
+
+Opt-in, **off by default**, and **Linux / Hyprland only**. When enabled, the host
+moves the active workspaces onto a headless output that is streamed to the remote
+client and covers the physical monitor with an opaque privacy surface, so anyone
+standing at the machine sees a blank screen instead of the live desktop. The
+physical output is never disabled (no `disabled` state, no DPMS off). When the
+last session ends the host moves every workspace back — including windows and
+workspaces created during the session — and normal output resumes. If anything
+fails, the host rolls back, keeps the session usable, and warns the client.
+
+### Enabling
+
+The flag is **not** exposed in the Hub UI; set it in the host's settings file and
+restart the service:
+
+```sh
+# ~/.config/tailremote/settings.json  (merge carefully — keep your other keys)
+{ "shareTab": "tailscale", "privacyHidePhysical": true }
+
+systemctl --user restart tailremote-host.service
+```
+
+Set `"privacyHidePhysical": false` (or remove the key) and restart to turn it back
+off; the key being absent means `false`.
+
+### Manual verification (needs a real remote client)
+
+The end-to-end behaviour requires an Android app or desktop viewer and is checked
+by hand on the host machine:
+
+1. **Hide on connect** — setting on, start a session. The physical monitor shows
+   the opaque privacy surface; the client sees the live, working desktop.
+2. **Work created mid-session returns** — create a new window/workspace while
+   connected, disconnect, and confirm it is back on the physical monitor (not
+   stranded on the removed headless output).
+3. **Crash recovery** — `kill -9` the host mid-session, restart it, and confirm the
+   desktop is restored and `~/.config/tailremote/privacy-active` is cleared.
+4. **Regression when off** — setting off, connecting behaves exactly as before (no
+   headless output, no privacy surface).
+
 ## Requesting New Distros or Compositors
 
 To keep issues organized, please upvote or comment on the pinned **[Linux Support Tracking Issue (#1)](https://github.com/LewisOrton/tailremote/issues/1)** for additional distributions, package formats (`.rpm`, Nix, Flatpak), Wayland compositors, or architectures. Open a separate issue only for concrete bugs on **Tested & Supported** setups above.

@@ -31,6 +31,42 @@ static void undo_moves(tr_privacy_t *p) {
     p->moved_n = 0;
 }
 
+/* Fill out with the first monitor matching headless (true/false) from the
+   monitor list. Returns true when one was found. */
+static bool find_monitor(tr_privacy_t *p, bool headless, char *out, size_t cap) {
+    if (!p->ops || !p->ops->list_monitors) return false;
+    tr_hypr_mon_t mons[64];
+    int n = p->ops->list_monitors(mons, 64);
+    for (int i = 0; i < n; ++i) {
+        if (mons[i].headless == headless) {
+            snprintf(out, cap, "%s", mons[i].name);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Move every workspace currently on `headless` back to its recorded monitor
+   (fallback when unknown). Shared by deactivate and recover. */
+static void sweep_off_headless(tr_privacy_t *p, const char *headless, const char *fallback) {
+    if (!headless || !headless[0]) return;
+    if (!p->ops || !p->ops->list_workspaces || !p->ops->move_workspace) return;
+    tr_hypr_ws_t ws[64];
+    int wn = p->ops->list_workspaces(ws, 64);
+    if (wn <= 0) return;
+    for (int i = 0; i < wn; ++i) {
+        if (strcmp(ws[i].monitor, headless) != 0) continue;
+        const char *dest = fallback;
+        for (int j = 0; j < p->moved_n; ++j) {
+            if (p->moved[j].ws == ws[i].id) {
+                dest = p->moved[j].from;
+                break;
+            }
+        }
+        if (dest) p->ops->move_workspace(ws[i].id, dest);
+    }
+}
+
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops) {
     if (!p) return;
     memset(p, 0, sizeof(*p));
@@ -149,26 +185,33 @@ void tr_privacy_deactivate(tr_privacy_t *p) {
     if (!p || !p->active || !p->ops) return;
     const char *fallback = p->target[0] ? p->target : NULL;
 
-    if (p->ops->list_workspaces && p->ops->move_workspace && p->headless[0]) {
-        tr_hypr_ws_t ws[64];
-        int wn = p->ops->list_workspaces(ws, 64);
-        if (wn > 0) {
-            for (int i = 0; i < wn; ++i) {
-                if (strcmp(ws[i].monitor, p->headless) != 0) continue;
-                const char *dest = fallback;
-                for (int j = 0; j < p->moved_n; ++j) {
-                    if (p->moved[j].ws == ws[i].id) {
-                        dest = p->moved[j].from;
-                        break;
-                    }
-                }
-                if (dest) p->ops->move_workspace(ws[i].id, dest);
-            }
-        }
-    }
+    sweep_off_headless(p, p->headless, fallback);
     if (p->ops->remove_headless && p->headless[0]) {
         p->ops->remove_headless(p->headless);
     }
+
+    p->active = false;
+    p->moved_n = 0;
+    p->headless[0] = '\0';
+    p->target[0] = '\0';
+}
+
+void tr_privacy_recover(tr_privacy_t *p) {
+    if (!p || !p->ops) return;
+
+    char headless[64];
+    snprintf(headless, sizeof(headless), "%s", p->headless);
+    if (!headless[0] && !find_monitor(p, true, headless, sizeof(headless))) {
+        p->active = false;
+        return; /* no headless output to recover from */
+    }
+
+    char fallback[64];
+    snprintf(fallback, sizeof(fallback), "%s", p->target);
+    if (!fallback[0]) find_monitor(p, false, fallback, sizeof(fallback));
+
+    sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
+    if (p->ops->remove_headless) p->ops->remove_headless(headless);
 
     p->active = false;
     p->moved_n = 0;

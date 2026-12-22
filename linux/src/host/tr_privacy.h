@@ -51,6 +51,13 @@ int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap);
    headless output. No-op when inactive. */
 void tr_privacy_deactivate(tr_privacy_t *p);
 
+/* Deactivate-like restore that is safe when no in-memory history exists (host
+   restart / crash while active). Discovers the headless output from the monitor
+   list when p->headless is unset, sweeps every workspace on it back to its
+   recorded monitor (else the first non-headless monitor), removes it, and
+   leaves active == false. Works with moved_n == 0. */
+void tr_privacy_recover(tr_privacy_t *p);
+
 bool tr_privacy_is_active(const tr_privacy_t *p);
 
 #ifdef __cplusplus

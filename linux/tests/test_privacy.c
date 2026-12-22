@@ -261,6 +261,29 @@ static void test_bad_targets(void) {
     assert(g_created == 0);
 }
 
+/* recover with no in-memory history (host restart): discover the headless
+   output from the monitor list and sweep its workspace back to the first
+   non-headless monitor. */
+static void test_recover_no_history(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(42, "TAILREMOTE"); /* stranded on the headless output */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(p.moved_n == 0);
+    assert(!tr_privacy_is_active(&p));
+
+    tr_privacy_recover(&p);
+
+    assert(!tr_privacy_is_active(&p));
+    assert(g_removed == 1); /* headless discovered + removed */
+    assert(g_moved_n == 1 && g_moved[0] == 42);
+    assert(strcmp(g_moved_to[0], "eDP-1") == 0); /* first non-headless */
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+}
+
 int main(void) {
     test_activate_deactivate();
     test_activate_idempotent();
@@ -268,6 +291,7 @@ int main(void) {
     test_rollback_ensure_failure();
     test_rollback_move_failure();
     test_bad_targets();
+    test_recover_no_history();
     puts("ok");
     return 0;
 }

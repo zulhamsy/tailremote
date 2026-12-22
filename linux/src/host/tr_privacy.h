@@ -42,6 +42,15 @@ typedef struct tr_privacy {
 /* Zero the controller and bind it to ops (ops is borrowed, not copied). */
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops);
 
+/* Host-restart crash marker: a file the host creates just before privacy turns
+   active and removes when it is released. A stale marker at start means the
+   previous run died while active, so the host must run tr_privacy_recover.
+   Filesystem-only (stdio), so the pure controller keeps linking into
+   test_privacy without the Hyprland/capture deps. Initialised with the resolved
+   marker path (config dir + "/privacy-active"); the host computes it. */
+int tr_privacy_marker_set(const char *path, bool on); /* 0 on success */
+bool tr_privacy_marker_present(const char *path);
+
 /* Hide monitor's workspaces behind a headless output created at the monitor's
    current mode + scale. Idempotent while active. On failure rolls back any
    partial change, sets a human-readable warn, and returns non-zero with

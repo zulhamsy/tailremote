@@ -234,6 +234,24 @@ bool tr_host_update_idle_state_locked(tr_host_t *host) {
     return tr_vdisp_update_idle(&host->vdisp, host_has_active_sessions_locked(host), tr_host_now_ms());
 }
 
+/* Resolve the crash-marker path (config dir + "/privacy-active"). Returns false
+   when the config dir is unavailable; callers then skip the marker (non-fatal). */
+static bool host_privacy_marker_path(char *out, size_t cap) {
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    int n = snprintf(out, cap, "%s/privacy-active", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Create (on) or remove (!on) the crash marker, skipping silently when the
+   config dir is unavailable (non-fatal). */
+static void host_privacy_marker_write(bool on) {
+    char mpath[PATH_MAX];
+    if (host_privacy_marker_path(mpath, sizeof(mpath))) {
+        tr_privacy_marker_set(mpath, on);
+    }
+}
+
 /* Hide the physical display behind a headless output when the opt-in setting is
    on and privacy is not already active. Never refuses the connection: on
    failure the controller has already rolled back, and we surface the warning to
@@ -252,6 +270,9 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
             snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
                      warn[0] ? warn : "privacy activation failed");
             pthread_mutex_unlock(&host->mu);
+        } else {
+            /* Record that privacy is live so a crash is recovered on next start. */
+            host_privacy_marker_write(true);
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
@@ -268,7 +289,11 @@ void tr_host_privacy_maybe_release(tr_host_t *host) {
         pthread_mutex_lock(&host->mu);
         bool busy = host_has_active_sessions_locked(host);
         pthread_mutex_unlock(&host->mu);
-        if (!busy) tr_privacy_deactivate(&host->privacy);
+        if (!busy) {
+            tr_privacy_deactivate(&host->privacy);
+            /* Clean release: clear the crash marker. */
+            host_privacy_marker_write(false);
+        }
     }
     pthread_mutex_unlock(&host->privacy_mu);
 }
@@ -597,6 +622,18 @@ int tr_host_start(tr_host_t *host) {
         }
     }
 
+    /* Crash recovery: a leftover marker means the previous run died while
+       privacy was active and left the physical display hidden. Restore it
+       before serving any session. */
+    {
+        char mpath[PATH_MAX];
+        if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
+            tr_privacy_marker_present(mpath)) {
+            tr_privacy_recover(&host->privacy);
+            tr_privacy_marker_set(mpath, false);
+        }
+    }
+
     tr_tailscale_query(&host->ts, host->cfg.https_port);
     if (host->ts.hostname[0]) {
         snprintf(host->hostname, sizeof(host->hostname), "%s", host->ts.hostname);
@@ -723,10 +760,12 @@ void tr_host_stop(tr_host_t *host) {
     tr_host_sync_sleep_inhibit(host);
 
     /* Restore the physical display on clean shutdown; the reaper (the normal
-       release path) is already stopped by this point. */
+       release path) is already stopped by this point. Clear the crash marker so
+       this clean exit is not misread as a crash on next start. */
     pthread_mutex_lock(&host->privacy_mu);
     tr_privacy_deactivate(&host->privacy);
     pthread_mutex_unlock(&host->privacy_mu);
+    host_privacy_marker_write(false);
 
     if (host->vdisp.name[0]) {
         tr_capture_remove_headless(host->vdisp.name);

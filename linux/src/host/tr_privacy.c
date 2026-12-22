@@ -77,6 +77,26 @@ bool tr_privacy_is_active(const tr_privacy_t *p) {
     return p && p->active;
 }
 
+int tr_privacy_marker_set(const char *path, bool on) {
+    if (!path || !path[0]) return -1;
+    if (on) {
+        FILE *f = fopen(path, "w");
+        if (!f) return -1;
+        fclose(f);
+        return 0;
+    }
+    if (!tr_privacy_marker_present(path)) return 0; /* already gone */
+    return remove(path) == 0 ? 0 : -1;
+}
+
+bool tr_privacy_marker_present(const char *path) {
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
 const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested) {
     if (p && p->active && p->headless[0]) return p->headless;
     return requested;

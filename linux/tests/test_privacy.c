@@ -3,7 +3,9 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---- fake compositor state ------------------------------------------------ */
 
@@ -313,7 +315,33 @@ static void test_recover_no_history(void) {
     assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
 }
 
+/* marker round-trip on a real directory, plus failure on an unusable path. */
+static void test_marker(void) {
+    char tmpl[] = "/tmp/tr_privacy_markerXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    assert(!tr_privacy_marker_present(path));
+
+    assert(tr_privacy_marker_set(path, true) == 0);
+    assert(tr_privacy_marker_present(path));
+
+    assert(tr_privacy_marker_set(path, false) == 0);
+    assert(!tr_privacy_marker_present(path));
+
+    /* the parent directory does not exist: creation must fail */
+    const char *bad = "/nonexistent-tailremote-dir/x/privacy-active";
+    assert(tr_privacy_marker_set(bad, true) != 0);
+    assert(!tr_privacy_marker_present(bad));
+
+    rmdir(dir);
+}
+
 int main(void) {
+    test_marker();
     test_activate_deactivate();
     test_activate_idempotent();
     test_new_workspace_returns();

@@ -139,6 +139,10 @@ struct tr_host {
     pthread_cond_t reaper_cv;
     bool reaper_stop;
     atomic_bool update_stop;
+
+    pthread_t clipboard_thread;
+    bool clipboard_started;
+    atomic_bool clipboard_stop;
 };
 
 /* tr_host.c */
@@ -189,6 +193,14 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s);
 tr_capture_t *tr_host_create_capture(tr_session_t *s);
 void tr_host_start_audio(tr_session_t *s);
 void tr_host_teardown_session_resources(tr_session_t *s);
+
+/* Clipboard text larger than this is sent as a 0x12 "fetch" frame instead of
+   inlined into the datachannel message. */
+#define TR_HOST_CLIPBOARD_INLINE_MAX (1u << 20)
+
+/* Push a clipboard-text change to one session (inline 0x12 frame, or a fetch
+   frame when the text is too large to inline). */
+void tr_host_media_send_clipboard_text(tr_session_t *s, const uint8_t *text, size_t len);
 
 /* tr_host_offer.c */
 void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,

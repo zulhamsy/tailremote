@@ -1,6 +1,8 @@
 #include "tr_host_internal.h"
+#include "tr_clipboard_sync.h"
 #include "tr_serve_error_log.h"
 #include "tr_settings.h"
+#include "tr_input.h"
 #include "wol/tr_wol.h"
 
 #include <dirent.h>
@@ -623,6 +625,87 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     return host;
 }
 
+/* --- clipboard watcher: propagate host clipboard changes to connected peers ---
+   The client cannot observe the host clipboard by itself (it only fetches over
+   HTTP on a paste round-trip), so a copy performed on the host never reaches the
+   viewer on Linux. macOS and Windows push a 0x12 control frame on change; this
+   watcher gives the Linux host the same behaviour. Only text is synced here. */
+#define TR_CLIP_CLIPBOARD_POLL_MS 400ULL
+#define TR_CLIP_CLIPBOARD_IDLE_MS 1500ULL
+
+static bool host_has_active_session(tr_host_t *host) {
+    bool any = false;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (s && atomic_load(&s->connected)) { any = true; break; }
+    }
+    pthread_mutex_unlock(&host->mu);
+    return any;
+}
+
+static void host_broadcast_clipboard_text(tr_host_t *host, const uint8_t *text, size_t len) {
+    tr_session_t *peers[TR_MAX_SESSIONS];
+    int n = 0;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (s && atomic_load(&s->connected)) peers[n++] = s;
+    }
+    pthread_mutex_unlock(&host->mu);
+    for (int i = 0; i < n; ++i) {
+        tr_host_media_send_clipboard_text(peers[i], text, len);
+    }
+}
+
+static bool clipboard_mime_is_text(const char *mime) {
+    return mime && (strncmp(mime, "text/", 5) == 0 || strcmp(mime, "UTF8_STRING") == 0);
+}
+
+static void *clipboard_thread_main(void *arg) {
+    tr_host_t *host = (tr_host_t *)arg;
+    tr_clipboard_sync_t sync_state;
+    tr_clipboard_sync_init(&sync_state);
+    bool had_session = false;
+
+    while (!atomic_load(&host->clipboard_stop)) {
+        uint64_t wait_ms = host_has_active_session(host) ? TR_CLIP_CLIPBOARD_POLL_MS
+                                                          : TR_CLIP_CLIPBOARD_IDLE_MS;
+        /* nanosleep takes a RELATIVE duration. */
+        struct timespec ts = {
+            .tv_sec = (time_t)(wait_ms / 1000ULL),
+            .tv_nsec = (long)((wait_ms % 1000ULL) * 1000000ULL),
+        };
+        nanosleep(&ts, NULL);
+        if (atomic_load(&host->clipboard_stop)) break;
+
+        if (!host_has_active_session(host)) { had_session = false; continue; }
+
+        /* A newly connected viewer should receive the current clipboard even if
+           it has not changed since a previous session. */
+        if (!had_session) {
+            tr_clipboard_sync_free(&sync_state);
+            tr_clipboard_sync_init(&sync_state);
+            had_session = true;
+        }
+
+        char mime[128] = {0};
+        uint8_t *data = NULL;
+        size_t len = 0;
+        if (tr_clipboard_read(mime, sizeof(mime), &data, &len) != 0 || !data) {
+            free(data);
+            continue;
+        }
+        if (clipboard_mime_is_text(mime) && tr_clipboard_sync_is_new(&sync_state, data, len)) {
+            host_broadcast_clipboard_text(host, data, len);
+        }
+        free(data);
+    }
+
+    tr_clipboard_sync_free(&sync_state);
+    return NULL;
+}
+
 int tr_host_start(tr_host_t *host) {
     if (!host) return -1;
 
@@ -732,6 +815,11 @@ int tr_host_start(tr_host_t *host) {
         host->reaper_started = true;
     }
 
+    atomic_store(&host->clipboard_stop, false);
+    if (pthread_create(&host->clipboard_thread, NULL, clipboard_thread_main, host) == 0) {
+        host->clipboard_started = true;
+    }
+
     char note[384];
     snprintf(note, sizeof(note), "Listening at %s", host->url);
     tr_omarchy_notify("TailRemote ready", note);
@@ -751,6 +839,11 @@ void tr_host_stop(tr_host_t *host) {
         pthread_mutex_unlock(&host->reaper_mu);
         pthread_join(host->reaper_thread, NULL);
         host->reaper_started = false;
+    }
+    if (host->clipboard_started) {
+        atomic_store(&host->clipboard_stop, true);
+        pthread_join(host->clipboard_thread, NULL);
+        host->clipboard_started = false;
     }
     /* Stop main control server before direct_http */
     if (host->http) {

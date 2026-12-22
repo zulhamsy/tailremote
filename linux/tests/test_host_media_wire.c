@@ -289,6 +289,28 @@ int main(void) {
     CHECK(atomic_load(&s.force_idr) == true);
     CHECK(g_rec.settle_calls == 1);
 
+    /* Host -> client clipboard: small text is an inline 0x12 frame. */
+    reset_rec();
+    tr_host_media_send_clipboard_text(&s, (const uint8_t *)"hello", 5);
+    CHECK(g_rec.binary_calls == 1);
+    CHECK(g_rec.binary_len == 11);
+    CHECK(g_rec.binary_buf[0] == 0x12u && g_rec.binary_buf[1] == 0x00u);
+    CHECK(g_rec.binary_buf[2] == 5u && g_rec.binary_buf[3] == 0u &&
+          g_rec.binary_buf[4] == 0u && g_rec.binary_buf[5] == 0u);
+    CHECK(memcmp(g_rec.binary_buf + 6, "hello", 5) == 0);
+
+    /* Oversized text falls back to the 0x12 "fetch" frame. */
+    reset_rec();
+    size_t big = TR_HOST_CLIPBOARD_INLINE_MAX + 1u;
+    uint8_t *bigbuf = (uint8_t *)malloc(big);
+    CHECK(bigbuf != NULL);
+    memset(bigbuf, 'A', big);
+    tr_host_media_send_clipboard_text(&s, bigbuf, big);
+    free(bigbuf);
+    CHECK(g_rec.binary_calls == 1);
+    CHECK(g_rec.binary_len == 6);
+    CHECK(g_rec.binary_buf[0] == 0x12u && g_rec.binary_buf[1] == 0x01u);
+
     pthread_mutex_destroy(&s.media_mu);
     puts("test_host_media_wire: all checks passed");
     return 0;

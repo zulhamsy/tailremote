@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "tr_clipboard_sync.h"
 #include "transfer_pacer.h"
 
 #include <math.h>
@@ -227,6 +228,30 @@ void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label) {
 
 static void on_rtc_datachannel_open(void *userdata, const char *label) {
     tr_host_media_on_datachannel_open((tr_session_t *)userdata, label);
+}
+
+/* Stub: implement after the failing test is confirmed. */
+void tr_host_media_send_clipboard_text(tr_session_t *s, const uint8_t *text, size_t len) {
+    if (!s || !s->rtc) return;
+
+    if (len <= TR_HOST_CLIPBOARD_INLINE_MAX) {
+        size_t cap = 6u + len;
+        uint8_t *frame = (uint8_t *)malloc(cap);
+        if (frame) {
+            size_t n = tr_clipboard_sync_encode_text(text, len, frame, cap);
+            if (n > 0) {
+                tailrtc_send_datachannel_binary(s->rtc, frame, n);
+                free(frame);
+                return;
+            }
+            free(frame);
+        }
+    }
+
+    uint8_t fetch[6];
+    if (tr_clipboard_sync_encode_fetch(fetch, sizeof(fetch)) == sizeof(fetch)) {
+        tailrtc_send_datachannel_binary(s->rtc, fetch, sizeof(fetch));
+    }
 }
 
 void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, size_t len) {

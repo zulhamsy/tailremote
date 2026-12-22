@@ -141,6 +141,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_status.c
   src/host/tr_host_peers.c
   src/host/tr_host_media.c
+  src/host/tr_clipboard_sync.c
   src/host/tr_host_offer.c
   src/host/tr_host_sessions.c
   src/host/tr_host_transfer.c
@@ -622,6 +623,7 @@ if(BUILD_TESTING)
   add_executable(test_host_media_wire
     tests/test_host_media_wire.c
     src/host/tr_host_media.c
+    src/host/tr_clipboard_sync.c
   )
   target_include_directories(test_host_media_wire PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -636,6 +638,21 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_host_media_wire PRIVATE pthread m)
   add_test(NAME test_host_media_wire COMMAND test_host_media_wire)
+
+  add_executable(test_clipboard_sync
+    tests/test_clipboard_sync.c
+    src/host/tr_clipboard_sync.c
+  )
+  target_include_directories(test_clipboard_sync PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_clipboard_sync PRIVATE _GNU_SOURCE)
+  target_compile_options(test_clipboard_sync PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_clipboard_sync COMMAND test_clipboard_sync)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

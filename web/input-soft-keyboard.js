@@ -32,6 +32,20 @@ export function isClipboardShortcut(code, mods) {
   return null;
 }
 
+// Maps a single soft-keyboard character to a DOM key code when it should be
+// forwarded as a key chord (so latched modifiers apply) rather than as text.
+// Android reserves modifier+Space for its own layout switch, so a hardware
+// keyboard never delivers that keydown; routing it here lets Super+Space work.
+function charToKeyCode(value) {
+  if (value.length !== 1) return '';
+  const ch = value;
+  if (ch === ' ') return 'Space';
+  if (ch >= 'a' && ch <= 'z') return 'Key' + ch.toUpperCase();
+  if (ch >= 'A' && ch <= 'Z') return 'Key' + ch;
+  if (ch >= '0' && ch <= '9') return 'Digit' + ch;
+  return '';
+}
+
 export function installSoftKeyboard({
   stage,
   softKeyboard,
@@ -72,8 +86,8 @@ export function installSoftKeyboard({
   function flushText() {
     const value = softKeyboard.value.replace(/^\u200b/, '');
     if (value) {
-      if (latched.size && /^[a-z\d]$/i.test(value)) {
-        const code = /[a-z]/i.test(value) ? 'Key' + value.toUpperCase() : 'Digit' + value;
+      const code = latched.size ? charToKeyCode(value) : '';
+      if (code) {
         const mods = modifiers();
         const clipAction = isClipboardShortcut(code, mods);
         if (clipAction === 'paste' && onBeforePaste) {

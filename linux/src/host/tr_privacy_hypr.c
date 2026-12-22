@@ -8,6 +8,7 @@
 #include "tr_capture.h"
 
 #include <stdio.h>
+#include <string.h>
 
 /* Forward the controller's desired output name (distinct from the host's own
    capture headless) and its created flag to the capture layer. */
@@ -16,12 +17,25 @@ static int ops_ensure_headless(const char *name, int w, int h, int fps, float sc
     return tr_capture_ensure_headless(name, w, h, fps, scale, out_name, out_cap, out_created);
 }
 
-/* Move compositor focus onto the headless output so the client's Super+N targets
-   the swapped-in workspaces (Omarchy keys Super+N on the focused monitor). */
-static int ops_focus_monitor(const char *mon) {
-    if (!mon || !mon[0]) return -1;
-    char expr[192];
-    int n = snprintf(expr, sizeof(expr), "hl.dispatch(hl.dsp.focus({ monitor = \"%s\" }))", mon);
+/* The workspace id `monitor` is currently showing (0 when unknown). */
+static int ops_active_workspace_id(const char *monitor, int *out_id) {
+    if (!monitor || !monitor[0] || !out_id) return -1;
+    tr_hypr_mon_t mons[64];
+    int n = tr_hypr_list_monitors(mons, 64);
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(mons[i].name, monitor) == 0) {
+            *out_id = mons[i].active_ws;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Focus a workspace (and, implicitly, its monitor). */
+static int ops_focus_workspace(int ws) {
+    char expr[128];
+    int n = snprintf(expr, sizeof(expr),
+                     "hl.dispatch(hl.dsp.focus({ workspace = tostring(%d) }))", ws);
     if (n <= 0 || (size_t)n >= sizeof(expr)) return -1;
     return tr_hypr_run_eval(expr, NULL, NULL);
 }
@@ -45,6 +59,7 @@ const tr_privacy_ops_t tr_privacy_hypr_ops = {
     tr_hypr_move_workspace,
     tr_privacy_surface_draw,
     tr_privacy_surface_clear,
-    ops_focus_monitor,
+    ops_active_workspace_id,
+    ops_focus_workspace,
     ops_change_workspace_id,
 };

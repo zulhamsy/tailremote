@@ -234,30 +234,24 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         }
     }
 
+    /* The workspace the target monitor is showing, so the client resumes it. */
+    int active_ws = 0;
+    if (p->ops->active_workspace_id) {
+        (void)p->ops->active_workspace_id(monitor, &active_ws);
+    }
+
     /* Move workspaces off *every* non-headless monitor, not just the target, so
-       no physical output keeps showing live work while a remote session is
-       active. Each move records its origin and original id for an exact restore,
-       and is adopted into the headless block when we know it. */
+       no physical output keeps showing live work. Ids are kept for now: the
+       headless's own (empty) placeholder still owns the first slot of its block,
+       so a moved workspace cannot be renumbered into that block until the
+       placeholder is released — which happens once we focus the user's
+       workspace on the headless. Each move records its origin and original id
+       for an exact restore. */
     for (int i = 0; i < wn; ++i) {
         if (strcmp(ws[i].monitor, p->headless) == 0) continue; /* already on ours */
         if (monitor_is_headless(mons, mn, ws[i].monitor)) continue; /* another headless */
-
-        int orig = ws[i].id;
-        int cur = orig;
-        if (p->headless_block > 0 && p->ops->change_workspace_id) {
-            int slot = (orig - 1) % 10;
-            if (slot < 0) slot += 10;
-            int target = p->headless_block * 10 + slot + 1;
-            if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
-                cur = target;
-            }
-        }
-
         if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
-            p->ops->move_workspace(cur, p->headless) != 0) {
-            if (cur != orig && p->ops->change_workspace_id) {
-                (void)p->ops->change_workspace_id(cur, orig);
-            }
+            p->ops->move_workspace(ws[i].id, p->headless) != 0) {
             undo_moves(p);
             if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
             p->headless[0] = '\0';
@@ -267,16 +261,29 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
             set_warn(warn, warn_cap, "could not move a workspace to the headless output");
             return -1;
         }
-        p->moved[p->moved_n].ws = cur;
-        p->moved[p->moved_n].orig_id = orig;
+        p->moved[p->moved_n].ws = ws[i].id;
+        p->moved[p->moved_n].orig_id = ws[i].id;
         snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", ws[i].monitor);
         p->moved_n++;
     }
 
-    /* Point the compositor focus at the headless so the client's Super+N targets
-       the swapped-in workspaces (best-effort). */
-    if (p->headless_block > 0 && p->ops->focus_monitor) {
-        (void)p->ops->focus_monitor(p->headless);
+    /* Focus the workspace the user was on, on the headless, so the streamed
+       output resumes their work (and the headless's empty placeholder is
+       released). Then adopt every moved workspace into the headless block so the
+       client's Super+N reaches it. */
+    if (active_ws > 0 && p->ops->focus_workspace) {
+        (void)p->ops->focus_workspace(active_ws);
+    }
+    if (p->headless_block > 0 && p->ops->change_workspace_id) {
+        for (int i = 0; i < p->moved_n; ++i) {
+            int orig = p->moved[i].orig_id;
+            int slot = (orig - 1) % 10;
+            if (slot < 0) slot += 10;
+            int target = p->headless_block * 10 + slot + 1;
+            if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
+                p->moved[i].ws = target;
+            }
+        }
     }
 
     if (p->ops->draw_surface) {

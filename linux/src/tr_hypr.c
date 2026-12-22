@@ -117,6 +117,8 @@ int tr_hypr_parse_monitors(const char *json, size_t len, tr_hypr_mon_t *out, int
         e.headless = monitor_name_is_headless(e.name);
         e.width = (int)tr_jv_i64(tr_jv_get(m, "width"), 0);
         e.height = (int)tr_jv_i64(tr_jv_get(m, "height"), 0);
+        const tr_jv_t *aw = tr_jv_get(m, "activeWorkspace");
+        if (tr_jv_is_obj(aw)) e.active_ws = (int)tr_jv_i64(tr_jv_get(aw, "id"), 0);
         double scale = tr_jv_num(tr_jv_get(m, "scale"), 1.0);
         scale_to_ratio(scale, &e.scale_num, &e.scale_den);
         int refresh = (int)lround(tr_jv_num(tr_jv_get(m, "refreshRate"), 0.0));

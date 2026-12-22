@@ -28,12 +28,14 @@ typedef struct {
     int (*draw_surface)(const char *monitor);
     void (*clear_surface)(void);
     /* Omarchy per-monitor workspaces integration (optional; may be NULL).
-       `focus_monitor` moves the compositor focus onto the headless output so the
-       client's Super+N targets the swapped-in workspaces. `change_workspace_id`
-       renumbers a workspace (Omarchy gives each monitor a block of ten ids, so a
-       workspace moved to another monitor must be adopted into that monitor's
-       block or Super+N will never reach it). */
-    int (*focus_monitor)(const char *mon);
+       Every monitor owns a block of ten ids and Super+N follows the focused
+       monitor's block, so a workspace moved to the headless must be adopted into
+       that block or Super+N will never reach it. `active_workspace_id` reports
+       the workspace shown on `monitor` (so the user's work can be re-focused on
+       the headless first); `focus_workspace` focuses a workspace and its
+       monitor; `change_workspace_id` renumbers a workspace into another block. */
+    int (*active_workspace_id)(const char *monitor, int *out_id);
+    int (*focus_workspace)(int ws);
     int (*change_workspace_id)(int ws, int new_id);
 } tr_privacy_ops_t;
 

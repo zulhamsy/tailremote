@@ -26,6 +26,7 @@ static const char *g_ensure_name = "TAILREMOTE";
 static int g_ensure_rc;
 static int g_created;
 static int g_removed;
+static char g_removed_name[64];
 
 static int g_move_fail_ws = -1; /* make moving this workspace fail */
 static int g_move_rc_all;       /* non-zero makes every move fail */
@@ -54,7 +55,7 @@ static int fake_ensure_headless(int w, int h, int fps, float scale, char *out_na
 }
 
 static int fake_remove_headless(const char *name) {
-    (void)name;
+    snprintf(g_removed_name, sizeof(g_removed_name), "%s", name ? name : "");
     g_removed++;
     return 0;
 }
@@ -94,6 +95,7 @@ static void reset(void) {
     g_ensure_rc = 0;
     g_created = 0;
     g_removed = 0;
+    g_removed_name[0] = '\0';
     g_move_fail_ws = -1;
     g_move_rc_all = 0;
 }
@@ -306,13 +308,45 @@ static void test_recover_no_history(void) {
     assert(p.moved_n == 0);
     assert(!tr_privacy_is_active(&p));
 
-    tr_privacy_recover(&p);
+    tr_privacy_recover(&p, NULL);
 
     assert(!tr_privacy_is_active(&p));
     assert(g_removed == 1); /* headless discovered + removed */
     assert(g_moved_n == 1 && g_moved[0] == 42);
     assert(strcmp(g_moved_to[0], "eDP-1") == 0); /* first non-headless */
     assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+}
+
+/* recover must never remove the caller's own headless output (exclude). */
+static void test_recover_excludes_host_headless(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("HOSTHEADLESS", true, 1920, 1080, "1920x1080@60", 1, 1); /* host vdisp */
+    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);   /* privacy */
+    add_ws(5, "TAILREMOTE");
+    add_ws(6, "HOSTHEADLESS"); /* unrelated work on the host headless */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+
+    tr_privacy_recover(&p, "HOSTHEADLESS");
+
+    /* the privacy headless was chosen and removed, not the host's own */
+    assert(g_removed == 1);
+    assert(strcmp(g_removed_name, "TAILREMOTE") == 0);
+    assert(g_moved_n == 1 && g_moved[0] == 5);
+    assert(strcmp(g_moved_to[0], "eDP-1") == 0);
+    assert(strcmp(g_ws[1].monitor, "HOSTHEADLESS") == 0); /* untouched */
+
+    /* contrast: without an exclusion, the first headless is taken instead */
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("HOSTHEADLESS", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE", true, 1920, 1080, "1920x1080@60", 1, 1);
+    tr_privacy_init(&p, &fake_ops);
+    tr_privacy_recover(&p, NULL);
+    assert(g_removed == 1);
+    assert(strcmp(g_removed_name, "HOSTHEADLESS") == 0);
 }
 
 /* marker round-trip on a real directory, plus failure on an unusable path. */
@@ -350,6 +384,7 @@ int main(void) {
     test_bad_targets();
     test_effective_display();
     test_recover_no_history();
+    test_recover_excludes_host_headless();
     puts("ok");
     return 0;
 }

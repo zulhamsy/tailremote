@@ -69,8 +69,10 @@ void tr_privacy_deactivate(tr_privacy_t *p);
    restart / crash while active). Discovers the headless output from the monitor
    list when p->headless is unset, sweeps every workspace on it back to its
    recorded monitor (else the first non-headless monitor), removes it, and
-   leaves active == false. Works with moved_n == 0. */
-void tr_privacy_recover(tr_privacy_t *p);
+   leaves active == false. Works with moved_n == 0. `exclude_name` (may be NULL)
+   is skipped when discovering the headless output, so a caller can protect its
+   own headless monitor (e.g. the host's capture headless) from removal. */
+void tr_privacy_recover(tr_privacy_t *p, const char *exclude_name);
 
 bool tr_privacy_is_active(const tr_privacy_t *p);
 

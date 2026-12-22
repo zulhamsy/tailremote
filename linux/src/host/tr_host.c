@@ -611,6 +611,20 @@ int tr_host_start(tr_host_t *host) {
         host->local_key_written = true;
     }
 
+    /* Crash recovery: a leftover marker means the previous run died while
+       privacy was active and left the physical display hidden. Restore it
+       before serving any session. INVARIANT: this must run before the host
+       creates its own `--headless` capture headless below, and passes that
+       headless name as an exclusion so recovery can never remove it. */
+    {
+        char mpath[PATH_MAX];
+        if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
+            tr_privacy_marker_present(mpath)) {
+            tr_privacy_recover(&host->privacy, host->vdisp.name);
+            tr_privacy_marker_set(mpath, false);
+        }
+    }
+
     if (host->cfg.headless) {
         tr_display_t d[4];
         if (tr_capture_list_displays(d, 4) <= 0) {
@@ -619,18 +633,6 @@ int tr_host_start(tr_host_t *host) {
                                            name, sizeof(name), NULL) == 0) {
                 tr_vdisp_record_startup(&host->vdisp, name);
             }
-        }
-    }
-
-    /* Crash recovery: a leftover marker means the previous run died while
-       privacy was active and left the physical display hidden. Restore it
-       before serving any session. */
-    {
-        char mpath[PATH_MAX];
-        if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
-            tr_privacy_marker_present(mpath)) {
-            tr_privacy_recover(&host->privacy);
-            tr_privacy_marker_set(mpath, false);
         }
     }
 

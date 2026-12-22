@@ -32,16 +32,17 @@ static void undo_moves(tr_privacy_t *p) {
 }
 
 /* Fill out with the first monitor matching headless (true/false) from the
-   monitor list. Returns true when one was found. */
-static bool find_monitor(tr_privacy_t *p, bool headless, char *out, size_t cap) {
+   monitor list, skipping one named `exclude` (the host's own capture headless,
+   which recovery must never remove). Returns true when one was found. */
+static bool find_monitor(tr_privacy_t *p, bool headless, const char *exclude, char *out, size_t cap) {
     if (!p->ops || !p->ops->list_monitors) return false;
     tr_hypr_mon_t mons[64];
     int n = p->ops->list_monitors(mons, 64);
     for (int i = 0; i < n; ++i) {
-        if (mons[i].headless == headless) {
-            snprintf(out, cap, "%s", mons[i].name);
-            return true;
-        }
+        if (mons[i].headless != headless) continue;
+        if (exclude && exclude[0] && strcmp(mons[i].name, exclude) == 0) continue;
+        snprintf(out, cap, "%s", mons[i].name);
+        return true;
     }
     return false;
 }
@@ -221,19 +222,19 @@ void tr_privacy_deactivate(tr_privacy_t *p) {
     p->target[0] = '\0';
 }
 
-void tr_privacy_recover(tr_privacy_t *p) {
+void tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     if (!p || !p->ops) return;
 
     char headless[64];
     snprintf(headless, sizeof(headless), "%s", p->headless);
-    if (!headless[0] && !find_monitor(p, true, headless, sizeof(headless))) {
+    if (!headless[0] && !find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
         p->active = false;
         return; /* no headless output to recover from */
     }
 
     char fallback[64];
     snprintf(fallback, sizeof(fallback), "%s", p->target);
-    if (!fallback[0]) find_monitor(p, false, fallback, sizeof(fallback));
+    if (!fallback[0]) find_monitor(p, false, exclude_name, fallback, sizeof(fallback));
 
     sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
     if (p->ops->remove_headless) p->ops->remove_headless(headless);

@@ -354,7 +354,7 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_settings_privacy PRIVATE _GNU_SOURCE)
   target_compile_options(test_settings_privacy PRIVATE
-    -Wall -Wextra -Werror
+    -Wall -Wextra -Werror -UNDEBUG
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   add_test(NAME test_settings_privacy COMMAND test_settings_privacy)
@@ -372,7 +372,7 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_hypr_parse PRIVATE _GNU_SOURCE)
   target_compile_options(test_hypr_parse PRIVATE
-    -Wall -Wextra -Werror
+    -Wall -Wextra -Werror -UNDEBUG
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   target_link_libraries(test_hypr_parse PRIVATE dl m)
@@ -387,7 +387,10 @@ if(BUILD_TESTING)
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
   )
   target_compile_definitions(test_privacy PRIVATE _GNU_SOURCE)
-  target_compile_options(test_privacy PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(test_privacy PRIVATE
+    -Wall -Wextra -Werror -UNDEBUG
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
   add_test(NAME test_privacy COMMAND test_privacy)
 
   add_executable(test_vaapi_hevc_geom

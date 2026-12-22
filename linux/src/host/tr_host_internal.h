@@ -7,6 +7,7 @@
 #include "tr_audio.h"
 #include "tr_capture.h"
 #include "tr_encoder.h"
+#include "tr_privacy.h"
 #include "tailhttp/tailhttp.h"
 #include "tr_input.h"
 #include "tr_json.h"
@@ -112,6 +113,7 @@ struct tr_host {
     tr_ts_status_t ts;
     tr_omarchy_theme_t omarchy;
     tr_sleep_inhibit_t sleep_inhibit;
+    tr_privacy_t privacy;
     tr_update_info_t update;
     bool update_launching;
     uint64_t update_launch_ms;
@@ -121,6 +123,7 @@ struct tr_host {
     pthread_mutex_t direct_ctrl_mu;
     pthread_mutex_t vdisp_mu;
     pthread_mutex_t sleep_inhibit_mu;
+    pthread_mutex_t privacy_mu;
     bool stopping;
     uint64_t direct_auth_gen;
     int pending_offers;
@@ -148,6 +151,8 @@ void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *
                                      char *out, size_t cap);
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
 void tr_host_sync_sleep_inhibit(tr_host_t *host);
+void tr_host_privacy_maybe_activate(tr_host_t *host);
+void tr_host_privacy_maybe_release(tr_host_t *host);
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);

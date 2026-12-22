@@ -135,6 +135,7 @@ set(TR_LINUX_SOURCES
   src/mdns/tr_mdns.c
   src/host/tr_host.c
   src/host/tr_privacy.c
+  src/host/tr_privacy_hypr.c
   src/host/tr_host_http.c
   src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c

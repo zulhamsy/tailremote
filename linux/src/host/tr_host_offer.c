@@ -274,6 +274,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         return;
     }
 
+    /* Hide the physical display behind a headless output before the session or
+       capture is created, so the client streams the private surface. */
+    tr_host_privacy_maybe_activate(host);
+
     /* Collect host IPs for ICE answer */
     char ip_storage[8][64];
     const char *host_ips[8];

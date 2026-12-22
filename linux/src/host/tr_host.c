@@ -234,6 +234,45 @@ bool tr_host_update_idle_state_locked(tr_host_t *host) {
     return tr_vdisp_update_idle(&host->vdisp, host_has_active_sessions_locked(host), tr_host_now_ms());
 }
 
+/* Hide the physical display behind a headless output when the opt-in setting is
+   on and privacy is not already active. Never refuses the connection: on
+   failure the controller has already rolled back, and we surface the warning to
+   the client through last_session_error (rollback + continue + warn). */
+void tr_host_privacy_maybe_activate(tr_host_t *host) {
+    if (!host) return;
+    if (!tr_settings_load_privacy_hide_physical()) return;
+
+    /* Serialise against maybe_release on the reaper thread and against a second
+       concurrent offer; the controller has no internal locking. */
+    pthread_mutex_lock(&host->privacy_mu);
+    if (!tr_privacy_is_active(&host->privacy)) {
+        char warn[192] = {0};
+        if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
+            pthread_mutex_lock(&host->mu);
+            snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
+                     warn[0] ? warn : "privacy activation failed");
+            pthread_mutex_unlock(&host->mu);
+        }
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+}
+
+/* Restore the physical display once no session and no pending offer remain.
+   Transient RTC disconnects keep the session counted, so this only fires on the
+   last teardown. */
+void tr_host_privacy_maybe_release(tr_host_t *host) {
+    if (!host) return;
+
+    pthread_mutex_lock(&host->privacy_mu);
+    if (tr_privacy_is_active(&host->privacy)) {
+        pthread_mutex_lock(&host->mu);
+        bool busy = host_has_active_sessions_locked(host);
+        pthread_mutex_unlock(&host->mu);
+        if (!busy) tr_privacy_deactivate(&host->privacy);
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+}
+
 void tr_host_reap_stale_sessions(tr_host_t *host) {
     if (!host) return;
     uint64_t now = tr_host_now_ms();
@@ -271,6 +310,9 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
     for (int i = 0; i < dead_count; ++i) {
         tr_host_teardown_session_resources(dead[i]);
     }
+    /* Also fires for sessions closed through the explicit close paths (which
+       never reach the dead list); the reaper walks this every few seconds. */
+    tr_host_privacy_maybe_release(host);
     if (need_wake) {
         tr_host_wake_reaper(host);
     }
@@ -513,6 +555,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
     pthread_mutex_init(&host->vdisp_mu, NULL);
     pthread_mutex_init(&host->sleep_inhibit_mu, NULL);
+    pthread_mutex_init(&host->privacy_mu, NULL);
     pthread_mutex_init(&host->reaper_mu, NULL);
     pthread_condattr_t cv_attr;
     pthread_condattr_init(&cv_attr);
@@ -520,6 +563,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_cond_init(&host->reaper_cv, &cv_attr);
     pthread_condattr_destroy(&cv_attr);
     tr_sleep_inhibit_init(&host->sleep_inhibit);
+    tr_privacy_init(&host->privacy, &tr_privacy_hypr_ops);
     host->transfer = tr_transfer_create();
     host->input = tr_input_create();
     tr_omarchy_read_theme(&host->omarchy);
@@ -678,6 +722,12 @@ void tr_host_stop(tr_host_t *host) {
     }
     tr_host_sync_sleep_inhibit(host);
 
+    /* Restore the physical display on clean shutdown; the reaper (the normal
+       release path) is already stopped by this point. */
+    pthread_mutex_lock(&host->privacy_mu);
+    tr_privacy_deactivate(&host->privacy);
+    pthread_mutex_unlock(&host->privacy_mu);
+
     if (host->vdisp.name[0]) {
         tr_capture_remove_headless(host->vdisp.name);
         tr_vdisp_clear(&host->vdisp);
@@ -692,6 +742,7 @@ void tr_host_destroy(tr_host_t *host) {
     pthread_cond_destroy(&host->reaper_cv);
     pthread_mutex_destroy(&host->reaper_mu);
     pthread_mutex_destroy(&host->sleep_inhibit_mu);
+    pthread_mutex_destroy(&host->privacy_mu);
     pthread_mutex_destroy(&host->vdisp_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);
     pthread_mutex_destroy(&host->mu);

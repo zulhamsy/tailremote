@@ -20,6 +20,11 @@ typedef struct {
     int (*move_workspace)(int ws, const char *mon);
 } tr_privacy_ops_t;
 
+/* Production ops backed by tr_hypr + tr_capture. Declared here so the host can
+   bind the controller; defined in tr_privacy_hypr.c (kept out of tr_privacy.c
+   so the pure controller keeps linking into test_privacy without those deps). */
+extern const tr_privacy_ops_t tr_privacy_hypr_ops;
+
 #define TR_PRIVACY_MAX_MOVED 64
 
 typedef struct tr_privacy {

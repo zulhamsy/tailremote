@@ -108,6 +108,64 @@ opt-in: it only appears while privacy is active. If the message cannot be drawn 
 Cairo/Pango unavailable, or a template that resolves to nothing — the cover still
 paints a solid opaque dark fill, never the live desktop.
 
+### Locking the host on disconnect (`lockOnDisconnect`)
+
+A locked host is not a dead host: the remote client can still connect to it and
+type the password at the streamed lock screen to unlock it, exactly as at the
+keyboard. This setting controls whether the host **re-locks itself** when the last
+remote session ends, so the machine is not left unlocked after a remote session.
+
+Opt-in, **off by default**, and **Linux / Hyprland only**. Like the flags above it
+is not in the Hub UI; set it in the host's settings file and restart the service:
+
+```sh
+# ~/.config/tailremote/settings.json  (merge carefully — keep your other keys)
+{
+  "shareTab": "tailscale",
+  "lockOnDisconnect": "restore"
+}
+
+systemctl --user restart tailremote-host.service
+```
+
+`lockOnDisconnect` takes one of three values (anything else, or the key being
+absent, means `off`):
+
+- **`off`** — never lock. The default.
+- **`restore`** — lock only if the host was already locked when the **first**
+  remote session connected. A host that was in use beforehand is left as it was;
+  a host that was locked (say, after the screen went idle) is put back to locked.
+- **`always`** — lock whenever the last remote session ends.
+
+The lock fires on a debounced "last session closed" transition (about 1.5 s), so a
+quick reconnect cancels it. It never fires on host stop, restart, or upgrade, and
+never when one session simply replaces another.
+
+Which locker is used is autodetected, in order: `omarchy system lock` →
+`loginctl lock-session` → `hyprlock` → `swaylock`. Override it with `lockCommand`,
+a command line run verbatim through `/bin/sh -c` (spaces, arguments, and
+metacharacters are preserved):
+
+```sh
+# ~/.config/tailremote/settings.json
+{ "lockOnDisconnect": "always", "lockCommand": "hyprlock --immediate" }
+```
+
+**Workflow.** Connect while the host is locked: the client sees the lock screen
+and types the password into it to unlock, then works normally. On disconnect the
+host re-locks according to the mode. The remote input path uses virtual devices
+and is never grabbed, so the remote side always has a way back in.
+
+#### Limitations
+
+- **The desktop is not shown live while the host stays locked.** The streamed
+  image is the compositor's lock screen for a same-seat `ext-session-lock`
+  session, not the hidden desktop behind it — the desktop only becomes visible
+  once the remote user types the password and unlocks.
+- **Privacy does not activate for a session that begins while the host is
+  locked.** Connecting to a locked host unlocks at the lock screen rather than
+  hiding it, so `privacyHidePhysical` stays inactive for that session.
+
 ### Blocking physical input (`tailremote-guard`)
 
 Covering the screen behind a headless output still leaves the physical keyboard

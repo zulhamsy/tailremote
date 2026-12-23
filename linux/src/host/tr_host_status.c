@@ -73,6 +73,10 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
        privacy_mu -> host->mu; the reaper may mutate the privacy state). */
     bool privacy_active = tr_host_privacy_snapshot(host, NULL, 0);
 
+    /* The lock state is sampled before taking host->mu: tr_lock_is_locked()
+       spawns a short-lived subprocess, which must not run under a host mutex. */
+    bool locked = tr_lock_is_locked();
+
     pthread_mutex_lock(&host->mu);
     tr_jb_kv_str(&jb, "name", host->hostname);
     tr_jb_kv_str(&jb, "platform", "linux");
@@ -109,6 +113,8 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_str(&jb, "networkError", host->ts.error);
     tr_jb_kv_bool(&jb, "launchAtLogin", false);
     tr_jb_kv_bool(&jb, "remoteUnlock", false);
+    tr_jb_kv_bool(&jb, "locked", locked);
+    tr_jb_kv_str(&jb, "lockOnDisconnect", tr_lock_mode_name(host->lock_mode));
     tr_jb_kv_bool(&jb, "displayModes", cap_modes);
     tr_jb_kv_bool(&jb, "virtualDisplays", cap_vdisp);
     tr_jb_kv_bool(&jb, "virtualDisplayDriverInstalled", cap_vdisp);

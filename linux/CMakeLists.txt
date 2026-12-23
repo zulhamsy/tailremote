@@ -394,6 +394,22 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_privacy COMMAND test_privacy)
 
+  add_executable(test_guard_auth
+    tests/test_guard_auth.c
+    src/guard/tr_guard_auth.c
+  )
+  target_include_directories(test_guard_auth PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_guard_auth PRIVATE _GNU_SOURCE)
+  target_compile_options(test_guard_auth PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_guard_auth PRIVATE pthread systemd)
+  add_test(NAME test_guard_auth COMMAND test_guard_auth)
+
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c
     src/encoder/tr_vaapi_buffers.c

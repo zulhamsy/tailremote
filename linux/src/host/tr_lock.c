@@ -16,9 +16,13 @@
 #include <string.h>
 
 bool tr_lock_is_locked(void) {
-    /* loginctl reports a `LockedHint=yes` property for the session. */
+    /* loginctl reports a `LockedHint=yes` property for the session. Resolve the
+       session from the environment: on systemd 262, `self` fails when the caller
+       belongs to no known session, so fall back to it only when unset. */
     if (tr_proc_find_in_path("loginctl")) {
-        const char *argv[] = {"loginctl", "show-session", "self", "-p", "LockedHint", NULL};
+        const char *sid = getenv("XDG_SESSION_ID");
+        const char *sel = (sid && sid[0]) ? sid : "self";
+        const char *argv[] = {"loginctl", "show-session", sel, "-p", "LockedHint", NULL};
         char *out = NULL;
         size_t len = 0;
         int rc = 0;

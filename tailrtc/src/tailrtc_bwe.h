@@ -125,6 +125,8 @@ typedef struct tailrtc_bwe_s {
     int64_t loss_win_start_us;
     int64_t last_loss_decrease_us;
     double last_loss_rate;
+    int64_t loss_clean_since_us;
+    int64_t last_loss_recover_us;
 
     /* Propagation RTT tracking (2-bucket windowed min-RTT in ms; 0 if unmeasured) */
     double rtt_ms;

@@ -19,6 +19,7 @@
 #define BWE_FAST_ACK_WINDOW_US 120000LL
 #define BWE_SENT_BUCKET_US     20000LL
 #define BWE_OWD_WIN_US         10000000LL
+#define BWE_LOSS_HOLD_US       1500000LL
 
 static uint32_t clamp_u32(double v, uint32_t lo, uint32_t hi)
 {
@@ -671,13 +672,39 @@ static void loss_controller_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t 
                 bwe->rate_state = 2; /* DECREASE */
                 bwe->last_decrease_us = now_us;
                 bwe->last_loss_decrease_us = now_us;
+                bwe->loss_clean_since_us = 0;
+                bwe->last_loss_recover_us = 0;
             }
-        } else if (loss_rate < 0.02) {
-            bwe->loss_target_bps = bwe->max_bps;
-        } else if (loss_rate <= 0.08 && bwe->loss_target_bps < bwe->max_bps &&
-                   bwe->qdelay_ms < 85.0) {
-            double recovered = (double)bwe->loss_target_bps * 1.35 + 500000.0;
-            bwe->loss_target_bps = clamp_u32(recovered, bwe->min_bps, bwe->max_bps);
+        } else if (loss_rate >= 0.04 && !sparse_sample) {
+            /* Sustained moderate-or-worse loss: wipe the clean streak. */
+            bwe->loss_clean_since_us = 0;
+            bwe->last_loss_recover_us = 0;
+        } else if (loss_rate < 0.025 && bwe->loss_target_bps < bwe->max_bps) {
+            /* Clean window: hold for BWE_LOSS_HOLD_US, then recover gradually. */
+            if (bwe->loss_clean_since_us == 0) {
+                bwe->loss_clean_since_us = now_us;
+                bwe->last_loss_recover_us = now_us;
+            } else if ((now_us - bwe->loss_clean_since_us) < BWE_LOSS_HOLD_US ||
+                       bwe->qdelay_ms >= 85.0) {
+                bwe->last_loss_recover_us = now_us;
+            } else {
+                double dt_sec = (double)(now_us - bwe->last_loss_recover_us) / 1e6;
+                if (dt_sec < 0.0) dt_sec = 0.0;
+                if (dt_sec > 1.0) dt_sec = 1.0;
+                if (dt_sec > 0.0) {
+                    double recovered = (double)bwe->loss_target_bps * pow(1.35, dt_sec) + 350000.0 * dt_sec;
+                    bwe->loss_target_bps = clamp_u32(recovered, bwe->min_bps, bwe->max_bps);
+                    bwe->last_loss_recover_us = now_us;
+                }
+            }
+        } else if (bwe->loss_target_bps < bwe->max_bps) {
+            /* Neutral band [0.025, 0.04) or sparse sample: pause recovery without
+             * wiping the clean streak, so mild random drops cannot starve it. */
+            bwe->last_loss_recover_us = now_us;
+        }
+        if (bwe->loss_target_bps >= bwe->max_bps) {
+            bwe->loss_clean_since_us = 0;
+            bwe->last_loss_recover_us = 0;
         }
     }
 

@@ -1215,6 +1215,126 @@ static void test_wan_app_limited_burst_and_lan_ramp(void)
     CHECK(lan.phase2_end_target_bps >= 50000000u);
 }
 
+/* Build a TWCC feedback packet with per-packet received/lost flags.
+ * lost[i] != 0 marks packet i as not received (status 0); recv_us[i] supplies the
+ * arrival time for received packets (small deltas, clamped at 255 = 63.75 ms). */
+static size_t build_twcc_lossy(uint8_t *buf,
+                               uint16_t base_seq,
+                               uint16_t count,
+                               uint32_t ref_time_64ms,
+                               uint8_t fb_cnt,
+                               const uint8_t *lost,
+                               const int64_t *recv_us)
+{
+    size_t pos = build_twcc_header(buf, base_seq, count, ref_time_64ms, fb_cnt);
+    int64_t prev_r = (int64_t)ref_time_64ms * 64000LL;
+    uint16_t i = 0;
+    while (i < count) {
+        if (lost[i]) {
+            uint16_t run = 1u;
+            while ((uint16_t)(i + run) < count && lost[i + run]) run++;
+            wr_be16(buf + pos, (uint16_t)(run & 0x1FFFu)); /* RL chunk, sym=0 (not received) */
+            pos += 2;
+            i = (uint16_t)(i + run);
+        } else {
+            uint16_t run = 1u;
+            while ((uint16_t)(i + run) < count && !lost[i + run]) run++;
+            wr_be16(buf + pos, (uint16_t)((1u << 13) | (run & 0x1FFFu))); /* RL chunk, sym=1 (small delta) */
+            pos += 2;
+            for (uint16_t k = 0; k < run; k++) {
+                int64_t d = (recv_us[i + k] - prev_r) / 250LL;
+                if (d < 0) d = 0;
+                if (d > 255) d = 255;
+                buf[pos++] = (uint8_t)d;
+                prev_r += d * 250LL;
+            }
+            i = (uint16_t)(i + run);
+        }
+    }
+    return finalize_twcc(buf, pos);
+}
+
+/* One clean 10 Mbps feedback batch: 100 x 1250 B packets at 1 ms spacing (100 ms). */
+static void feed_clean_10mbps_batch(tailrtc_bwe_t *bwe, uint16_t *seq, int64_t *send_us, uint8_t *fb_cnt)
+{
+    uint8_t deltas[100];
+    uint16_t base = *seq;
+    int64_t recv0 = *send_us + 20000LL;
+    uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
+    int64_t prev_r = (int64_t)ref_64ms * 64000LL;
+    for (int i = 0; i < 100; i++) {
+        int64_t pkt_send = *send_us + (int64_t)i * 1000LL;
+        int64_t pkt_recv = pkt_send + 20000LL;
+        tailrtc_bwe_on_packet_sent(bwe, (*seq)++, pkt_send, 1250u, 0);
+        int64_t d = (pkt_recv - prev_r) / 250LL;
+        if (d < 0) d = 0;
+        if (d > 255) d = 255;
+        deltas[i] = (uint8_t)d;
+        prev_r += d * 250LL;
+    }
+    uint8_t pkt[256];
+    size_t plen = build_twcc_rl_small(pkt, base, 100u, ref_64ms, (*fb_cnt)++, deltas);
+    uint32_t out_bps = 0;
+    CHECK(tailrtc_bwe_on_twcc_feedback(bwe, pkt, plen, *send_us + 100000LL, &out_bps) >= 0);
+    *send_us += 100000LL;
+}
+
+static void test_loss_hysteresis_no_snap_and_clean_recovery(void)
+{
+    tailrtc_bwe_t bwe;
+    tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+
+    uint16_t seq = 1u;
+    int64_t send_us = 1000000LL;
+    uint8_t fb_cnt = 0;
+
+    /* Phase 1: clean 10 Mbps baseline (15 batches = 1.5 s). */
+    for (int round = 0; round < 15; round++) {
+        feed_clean_10mbps_batch(&bwe, &seq, &send_us, &fb_cnt);
+    }
+
+    /* Phase 2: 20% loss burst (every 5th of 100 packets lost) -> loss cut below 10 Mbps. */
+    {
+        uint8_t lost[100];
+        int64_t recv_us[100];
+        uint16_t base = seq;
+        int64_t recv0 = send_us + 20000LL;
+        uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
+        for (int i = 0; i < 100; i++) {
+            int64_t pkt_send = send_us + (int64_t)i * 1000LL;
+            tailrtc_bwe_on_packet_sent(&bwe, seq++, pkt_send, 1250u, 0);
+            lost[i] = (uint8_t)((i % 5) == 4);
+            recv_us[i] = pkt_send + 20000LL;
+        }
+        uint8_t pkt[512];
+        size_t plen = build_twcc_lossy(pkt, base, 100u, ref_64ms, fb_cnt++, lost, recv_us);
+        uint32_t out_bps = 0;
+        CHECK(tailrtc_bwe_on_twcc_feedback(&bwe, pkt, plen, send_us + 100000LL, &out_bps) >= 0);
+        send_us += 100000LL;
+    }
+    uint32_t cut_bps = bwe.loss_target_bps;
+    CHECK(cut_bps < 10000000u);
+
+    /* Phase 3: 5 clean < 2% windows (500 ms, inside the 1.5 s hold):
+     * loss_target_bps must NOT snap to max_bps. */
+    for (int round = 0; round < 5; round++) {
+        feed_clean_10mbps_batch(&bwe, &seq, &send_us, &fb_cnt);
+        CHECK(bwe.loss_target_bps == cut_bps);
+    }
+
+    /* Phase 4: 120 clean 10 Mbps windows (12 s): monotonic recovery with a bounded
+     * per-window step (no 1.0 s jump when the hold expires), reaching >= 0.90 * max_bps. */
+    uint32_t prev = bwe.loss_target_bps;
+    for (int round = 0; round < 120; round++) {
+        feed_clean_10mbps_batch(&bwe, &seq, &send_us, &fb_cnt);
+        uint32_t next = bwe.loss_target_bps;
+        CHECK((double)next <= (double)prev * 1.15 + 150000.0);
+        CHECK(next >= prev);
+        prev = next;
+    }
+    CHECK(bwe.loss_target_bps >= 22500000u);
+}
+
 int main(void)
 {
     test_twcc_malformed_and_truncated();
@@ -1231,6 +1351,7 @@ int main(void)
     test_semi_idle_slow_204_to_200_bottleneck();
     test_initial_rtt_bwe_start();
     test_wan_app_limited_burst_and_lan_ramp();
+    test_loss_hysteresis_no_snap_and_clean_recovery();
     printf("test_bwe: PASS\n");
     return 0;
 }

@@ -1,21 +1,23 @@
-/* Opaque privacy cover on a physical output: a fullscreen, pass-through
- * zwlr-layer-shell surface on the OVERLAY layer. The buffer is always filled a
- * solid dark colour first; when a message has been set and the panel's Cairo
- * renderer is available its resolved lines are drawn centred on top. Any
- * failure leaves the solid fill — the cover is never transparent. See
+/* Opaque privacy cover on every physical output: each output gets a fullscreen,
+ * pass-through zwlr-layer-shell surface on the OVERLAY layer. Every buffer is
+ * always filled a solid dark colour first; when a message has been set and the
+ * panel's Cairo renderer is available its resolved lines are drawn centred on
+ * top. Any failure leaves the solid fill — a cover is never transparent. See
  * tr_privacy_surface.h for the contract. OVERLAY (not TOP) so a bar/shell
  * restart that remaps its own TOP-layer surfaces cannot re-expose a strip.
  *
- * The cover owns its own Wayland connection. While a cover is up a single
- * dispatch-loop thread (ps_loop) owns that connection: it reads events (layer
- * configure/closed, wl_buffer.release), re-renders about once a second so the
- * live {now} clock ticks, and re-attaches a free buffer from a two-buffer pool
- * (a buffer is only rebuilt/re-attached after the compositor has released it).
- * tr_privacy_surface_draw() starts the thread once; tr_privacy_surface_clear()
- * stops and joins it before tearing the connection down. The redraw thread and
- * the teardown path never hold each other's locks, so clear never deadlocks.
+ * The module owns a single Wayland connection shared by every cover. While a
+ * cover is up one dispatch-loop thread (ps_loop) owns that connection: it reads
+ * events (layer configure/closed, wl_buffer.release), re-renders every cover
+ * about once a second so the live {now} clock ticks, and re-attaches a free
+ * buffer from each cover's two-buffer pool (a buffer is only rebuilt/re-attached
+ * after the compositor has released it). tr_privacy_surface_draw() /
+ * tr_privacy_surface_draw_all() start the thread once;
+ * tr_privacy_surface_clear() / _clear_all() stop and join it before tearing the
+ * connection down. The redraw thread and the teardown path never hold each
+ * other's locks, so clear never deadlocks.
  *
- * The buffer is allocated at the target output's physical scale and
+ * Each buffer is allocated at its output's physical scale and
  * wl_surface_set_buffer_scale() is set accordingly, so text is crisp on HiDPI.
  * A failed map (or a failure to attach an opaque buffer) is reported to the
  * caller, which treats it as non-fatal. */
@@ -39,6 +41,7 @@
 #include <wayland-client.h>
 
 #include "host/tr_privacy_text.h"
+#include "tr_hypr.h"
 #include "tr_panel_internal.h"
 #include "tr_privacy_surface_pure.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -58,7 +61,7 @@ static const uint32_t TR_PRIVACY_FILL = 0xFF101014u;
 static const tr_rgba_t PS_FG = { 0.94, 0.94, 0.96, 1.0 };
 static const tr_rgba_t PS_FG_SECONDARY = { 0.62, 0.63, 0.70, 1.0 };
 
-/* One shm buffer of the double-buffered pool. `busy` is true while the
+/* One shm buffer of a cover's double-buffered pool. `busy` is true while the
  * compositor may still read it (set on attach, cleared by wl_buffer.release). */
 typedef struct {
     struct wl_buffer *wl;
@@ -76,6 +79,24 @@ typedef struct {
     int scale;
 } tr_ps_output_t;
 
+/* One cover: its own layer surface + double-buffered pool on `name`. All covers
+ * share the connection, compositor, shm and message state in g_ps. */
+typedef struct {
+    struct wl_surface *surface;
+    struct zwlr_layer_surface_v1 *layer_surface;
+
+    ps_buf_t bufs[PS_NBUF];
+
+    char name[64];
+    int target_scale;
+
+    /* Configure geometry the buffers are laid out for. */
+    int cfg_w;
+    int cfg_h;
+    int cfg_scale;
+    bool configured;
+} ps_cover_t;
+
 typedef struct {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -84,23 +105,10 @@ typedef struct {
     struct wl_shm *shm;
     struct zwlr_layer_shell_v1 *layer_shell;
     uint32_t layer_shell_ver;
-    struct wl_surface *surface;
-    struct zwlr_layer_surface_v1 *layer_surface;
-
-    /* Double-buffered shm pool. */
-    ps_buf_t bufs[PS_NBUF];
 
     tr_ps_output_t outputs[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
     int output_count;
 
-    /* Target output scale (captured from wl_output.scale) and the configure
-       geometry the buffers are laid out for. */
-    int target_scale;
-    int cfg_w;
-    int cfg_h;
-    int cfg_scale;
-
-    bool configured;
     bool active;
 
     /* Message state + renderer. Persists across teardown so re-activating a
@@ -113,6 +121,13 @@ typedef struct {
 } tr_ps_t;
 
 static tr_ps_t g_ps;
+
+/* The mapped covers (one per selected, non-headless output). g_cover_count is
+ * only mutated with the loop stopped (setup before start; teardown after join)
+ * and is read by the loop under g_ps_mu. */
+static ps_cover_t g_covers[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
+static int g_cover_count;
+
 static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Dispatch-loop thread state. g_loop_mu only guards the start/stop handshake and
@@ -179,8 +194,8 @@ static void ps_destroy_buffer(ps_buf_t *b) {
     b->scale = 1;
 }
 
-static void ps_destroy_buffers(void) {
-    for (int i = 0; i < PS_NBUF; ++i) ps_destroy_buffer(&g_ps.bufs[i]);
+static void ps_destroy_buffers(ps_cover_t *c) {
+    for (int i = 0; i < PS_NBUF; ++i) ps_destroy_buffer(&c->bufs[i]);
 }
 
 /* Allocate and fill one opaque buffer for a w x h logical surface at `scale`
@@ -230,15 +245,15 @@ static bool ps_create_buffer(ps_buf_t *b, int w, int h, int scale) {
 
 /* The scale to render at, clamped and gated on compositor support for
  * wl_surface.set_buffer_scale (v3). */
-static int ps_effective_scale(void) {
+static int ps_effective_scale(int target_scale) {
     if (g_ps.compositor_ver < 3) return 1;
-    return tr_privacy_clamp_scale(g_ps.target_scale);
+    return tr_privacy_clamp_scale(target_scale);
 }
 
 /* True when the pool already holds buffers laid out for this geometry. */
-static bool ps_buffers_match(int w, int h, int scale) {
+static bool ps_buffers_match(const ps_cover_t *c, int w, int h, int scale) {
     for (int i = 0; i < PS_NBUF; ++i) {
-        const ps_buf_t *b = &g_ps.bufs[i];
+        const ps_buf_t *b = &c->bufs[i];
         if (!b->wl || b->w_logical != w || b->h_logical != h || b->scale != scale) {
             return false;
         }
@@ -247,28 +262,29 @@ static bool ps_buffers_match(int w, int h, int scale) {
 }
 
 /* True when the compositor may still be reading at least one buffer. */
-static bool ps_any_busy(void) {
+static bool ps_any_busy(const ps_cover_t *c) {
     for (int i = 0; i < PS_NBUF; ++i) {
-        if (g_ps.bufs[i].busy) return true;
+        if (c->bufs[i].busy) return true;
     }
     return false;
 }
 
-/* Ensure the pool holds buffers for this geometry. Rebuilds only when every
- * buffer is free, so a buffer the compositor still reads is never destroyed
- * under it. Returns true when the pool matches the requested geometry. */
-static bool ps_ensure_buffers(int w, int h, int scale) {
+/* Ensure a cover's pool holds buffers for this geometry. Rebuilds only when
+ * every buffer is free, so a buffer the compositor still reads is never
+ * destroyed under it. Returns true when the pool matches the requested
+ * geometry. */
+static bool ps_ensure_buffers(ps_cover_t *c, int w, int h, int scale) {
     scale = tr_privacy_clamp_scale(scale);
-    if (ps_buffers_match(w, h, scale)) return true;
-    if (ps_any_busy()) return false; /* defer: cannot rebuild safely yet */
+    if (ps_buffers_match(c, w, h, scale)) return true;
+    if (ps_any_busy(c)) return false; /* defer: cannot rebuild safely yet */
 
-    ps_destroy_buffers();
-    if (g_ps.compositor_ver >= 3 && g_ps.surface) {
-        wl_surface_set_buffer_scale(g_ps.surface, scale);
+    ps_destroy_buffers(c);
+    if (g_ps.compositor_ver >= 3 && c->surface) {
+        wl_surface_set_buffer_scale(c->surface, scale);
     }
     for (int i = 0; i < PS_NBUF; ++i) {
-        if (!ps_create_buffer(&g_ps.bufs[i], w, h, scale)) {
-            ps_destroy_buffers();
+        if (!ps_create_buffer(&c->bufs[i], w, h, scale)) {
+            ps_destroy_buffers(c);
             return false;
         }
     }
@@ -372,33 +388,41 @@ static void ps_paint(ps_buf_t *b, int w_logical, int h_logical, int scale) {
 
 /* ---- render tick ---------------------------------------------------------- */
 
-/* Ensure buffers, paint a free one, and attach/commit it. Returns true when an
- * opaque buffer is attached (so the cover is present); false when no opaque
- * buffer could be ensured. Called on the setup thread (once, before the loop
- * starts) and by the loop about once a second. */
-static bool ps_render_tick(void) {
-    if (!g_ps.configured || !g_ps.surface) return false;
-    int w = g_ps.cfg_w;
-    int h = g_ps.cfg_h;
+/* Ensure buffers for a cover, paint a free one, and attach/commit it. Returns
+ * true when an opaque buffer is attached (so the cover is present); false when
+ * no opaque buffer could be ensured. Called on the setup thread (once, before
+ * the loop starts) and by the loop about once a second. */
+static bool ps_render_tick(ps_cover_t *c) {
+    if (!c || !c->configured || !c->surface) return false;
+    int w = c->cfg_w;
+    int h = c->cfg_h;
     if (w <= 0 || h <= 0) return false;
-    int scale = tr_privacy_clamp_scale(g_ps.cfg_scale);
+    int scale = tr_privacy_clamp_scale(c->cfg_scale);
 
-    if (!ps_ensure_buffers(w, h, scale)) {
-        return ps_any_busy(); /* previous frame still shown, if any */
+    if (!ps_ensure_buffers(c, w, h, scale)) {
+        return ps_any_busy(c); /* previous frame still shown, if any */
     }
 
     bool busy[PS_NBUF];
-    for (int i = 0; i < PS_NBUF; ++i) busy[i] = g_ps.bufs[i].busy;
+    for (int i = 0; i < PS_NBUF; ++i) busy[i] = c->bufs[i].busy;
     int idx = tr_privacy_pick_free_buffer(busy, PS_NBUF);
-    if (idx < 0) return ps_any_busy(); /* all held: keep the current frame */
+    if (idx < 0) return ps_any_busy(c); /* all held: keep the current frame */
 
-    ps_buf_t *b = &g_ps.bufs[idx];
+    ps_buf_t *b = &c->bufs[idx];
     ps_paint(b, w, h, scale);
-    wl_surface_attach(g_ps.surface, b->wl, 0, 0);
-    wl_surface_damage(g_ps.surface, 0, 0, w, h);
-    wl_surface_commit(g_ps.surface);
+    wl_surface_attach(c->surface, b->wl, 0, 0);
+    wl_surface_damage(c->surface, 0, 0, w, h);
+    wl_surface_commit(c->surface);
     b->busy = true;
     return true;
+}
+
+/* Re-render every configured cover. Only on a tick (or an explicit wake), so a
+ * static cover is not repainted at compositor frame rate. */
+static void ps_render_all(void) {
+    for (int i = 0; i < g_cover_count; ++i) {
+        (void)ps_render_tick(&g_covers[i]);
+    }
 }
 
 /* ---- dispatch loop -------------------------------------------------------- */
@@ -478,7 +502,7 @@ static void *ps_loop(void *arg) {
         if (tick) {
             /* Re-render for the live {now} clock / a pending message change. */
             pthread_mutex_lock(&g_ps_mu);
-            (void)ps_render_tick();
+            if (g_ps.active) ps_render_all();
             pthread_mutex_unlock(&g_ps_mu);
         }
     }
@@ -552,33 +576,34 @@ static void ps_loop_stop_and_join(void) {
 /* ---- surface listeners ---------------------------------------------------- */
 
 /* Runs in the dispatch thread while it holds no g_ps_mu (the setup path holds
- * g_ps_mu but is also the dispatch thread), so these must not lock g_ps_mu. */
+ * g_ps_mu but is also the dispatch thread), so these must not lock g_ps_mu.
+ * `data` is the ps_cover_t this layer surface belongs to. */
 static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t serial,
                          uint32_t w, uint32_t h) {
-    (void)data;
+    ps_cover_t *c = (ps_cover_t *)data;
     zwlr_layer_surface_v1_ack_configure(ls, serial);
-    if (!g_ps.surface) return;
+    if (!c || !c->surface) return;
     if (w == 0 || h == 0) return; /* compositor has not fixed a size yet */
 
-    g_ps.cfg_w = (int)w;
-    g_ps.cfg_h = (int)h;
-    g_ps.cfg_scale = ps_effective_scale();
-    g_ps.configured = true;
+    c->cfg_w = (int)w;
+    c->cfg_h = (int)h;
+    c->cfg_scale = ps_effective_scale(c->target_scale);
+    c->configured = true;
 
     if (g_ps.compositor) {
         struct wl_region *opaque = wl_compositor_create_region(g_ps.compositor);
         if (opaque) {
             wl_region_add(opaque, 0, 0, (int32_t)w, (int32_t)h);
-            wl_surface_set_opaque_region(g_ps.surface, opaque);
+            wl_surface_set_opaque_region(c->surface, opaque);
             wl_region_destroy(opaque);
         }
     }
 }
 
 static void ls_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
-    (void)data;
+    ps_cover_t *c = (ps_cover_t *)data;
     (void)ls;
-    g_ps.configured = false; /* compositor dismissed the cover */
+    if (c) c->configured = false; /* compositor dismissed the cover */
 }
 
 static const struct zwlr_layer_surface_v1_listener g_ls_listener = {
@@ -669,25 +694,94 @@ static void ps_find_output(const char *name, struct wl_output **out, int *scale)
     }
 }
 
+/* ---- covers --------------------------------------------------------------- */
+
+/* True when every mapped cover has been configured. */
+static bool ps_all_configured(void) {
+    if (g_cover_count == 0) return false;
+    for (int i = 0; i < g_cover_count; ++i) {
+        if (!g_covers[i].configured) return false;
+    }
+    return true;
+}
+
+/* Destroy one cover (buffers, layer surface, wl_surface). Safe on a partially
+ * mapped slot. */
+static void ps_destroy_cover(ps_cover_t *c) {
+    ps_destroy_buffers(c);
+    if (c->layer_surface) {
+        zwlr_layer_surface_v1_destroy(c->layer_surface);
+        c->layer_surface = NULL;
+    }
+    if (c->surface) {
+        wl_surface_destroy(c->surface);
+        c->surface = NULL;
+    }
+    c->configured = false;
+}
+
+/* Map one fullscreen, pass-through OVERLAY cover on the named output. On
+ * failure the caller tears the whole connection down; a slot that was started
+ * is left for ps_teardown (g_cover_count already counts it). Returns true when
+ * the surface was committed (configure arrives later, on the roundtrip or the
+ * loop). */
+static bool ps_map_cover(const char *name) {
+    if (!name || !name[0]) return false;
+    if (g_cover_count >= TR_PRIVACY_SURFACE_MAX_OUTPUTS) return false;
+
+    struct wl_output *out = NULL;
+    int out_scale = 1;
+    ps_find_output(name, &out, &out_scale);
+    if (!out) return false;
+
+    ps_cover_t *c = &g_covers[g_cover_count];
+    memset(c, 0, sizeof *c);
+    g_cover_count++; /* count the slot now so teardown cleans a partial map */
+
+    c->target_scale = out_scale;
+    snprintf(c->name, sizeof c->name, "%s", name);
+
+    c->surface = wl_compositor_create_surface(g_ps.compositor);
+    if (!c->surface) return false;
+
+    /* pass-through: empty input region so pointer input reaches what is below */
+    struct wl_region *empty = wl_compositor_create_region(g_ps.compositor);
+    if (empty) {
+        wl_surface_set_input_region(c->surface, empty);
+        wl_region_destroy(empty);
+    }
+
+    c->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+        g_ps.layer_shell, c->surface, out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+        TR_PRIVACY_SURFACE_NS);
+    if (!c->layer_surface) return false;
+    zwlr_layer_surface_v1_add_listener(c->layer_surface, &g_ls_listener, c);
+
+    zwlr_layer_surface_v1_set_anchor(c->layer_surface,
+                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    /* Negative exclusive zone: reserve no space AND ignore every other
+       surface's exclusive zone, so the cover spans the full output (a plain 0
+       leaves the compositor's reserved bar strip — e.g. omarchy-bar's 26px —
+       visible on top of us). Full coverage is the whole point of the cover. */
+    zwlr_layer_surface_v1_set_exclusive_zone(c->layer_surface, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        c->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_size(c->layer_surface, 0, 0);
+
+    wl_surface_commit(c->surface);
+    return true;
+}
+
 /* ---- teardown ------------------------------------------------------------- */
 
 /* Runs only with the dispatch thread stopped (or never started) and g_ps_mu
    held. */
 static void ps_teardown(void) {
-    ps_destroy_buffers();
-    if (g_ps.layer_surface) {
-        zwlr_layer_surface_v1_destroy(g_ps.layer_surface);
-        g_ps.layer_surface = NULL;
-    }
-    if (g_ps.surface) {
-        wl_surface_destroy(g_ps.surface);
-        g_ps.surface = NULL;
-    }
-    for (int i = 0; i < g_ps.output_count; ++i) {
-        if (g_ps.outputs[i].output) wl_output_destroy(g_ps.outputs[i].output);
-        g_ps.outputs[i].output = NULL;
-    }
-    g_ps.output_count = 0;
+    for (int i = 0; i < g_cover_count; ++i) ps_destroy_cover(&g_covers[i]);
+    g_cover_count = 0;
     /* zwlr_layer_shell_v1.destroy exists since v3; skip it otherwise and let
        the disconnect clean up. */
     if (g_ps.layer_shell && g_ps.layer_shell_ver >= 3) {
@@ -717,25 +811,16 @@ static void ps_teardown(void) {
         tr_panel_gfx_unload(&g_ps.gfx);
         g_ps.gfx_ok = false;
     }
-    g_ps.target_scale = 1;
-    g_ps.cfg_w = 0;
-    g_ps.cfg_h = 0;
-    g_ps.cfg_scale = 1;
-    g_ps.configured = false;
+    g_ps.output_count = 0;
     g_ps.active = false;
 }
 
 /* ---- public API ----------------------------------------------------------- */
 
-int tr_privacy_surface_draw(const char *monitor) {
-    if (!monitor || !monitor[0]) return -1;
-
-    pthread_mutex_lock(&g_ps_mu);
-    if (g_ps.active) { /* idempotent while a cover is up */
-        pthread_mutex_unlock(&g_ps_mu);
-        return 0;
-    }
-
+/* Shared draw path: connect, discover globals/outputs, map one cover per name,
+ * wait for a configure, attach an opaque buffer, and start the loop. Requires
+ * g_ps_mu held and no cover active. */
+static int ps_draw_common(const char **names, int count) {
     int rc = -1;
 
     /* Optional renderer: loaded once; failure is fine (solid cover remains). */
@@ -752,51 +837,28 @@ int tr_privacy_surface_draw(const char *monitor) {
 
     if (!g_ps.compositor || !g_ps.shm || !g_ps.layer_shell) goto done;
 
-    struct wl_output *out = NULL;
-    int out_scale = 1;
-    ps_find_output(monitor, &out, &out_scale);
-    if (!out) goto done;
-    g_ps.target_scale = out_scale;
-
-    g_ps.surface = wl_compositor_create_surface(g_ps.compositor);
-    if (!g_ps.surface) goto done;
-
-    /* pass-through: empty input region so pointer input reaches what is below */
-    struct wl_region *empty = wl_compositor_create_region(g_ps.compositor);
-    if (empty) {
-        wl_surface_set_input_region(g_ps.surface, empty);
-        wl_region_destroy(empty);
+    /* Map every requested output we can. An output whose connector name the
+       compositor does not expose is skipped; the others are still covered. */
+    for (int i = 0; i < count && g_cover_count < TR_PRIVACY_SURFACE_MAX_OUTPUTS; ++i) {
+        if (!ps_map_cover(names[i])) {
+            fprintf(stderr, "privacy surface: cannot cover output '%s'\n", names[i]);
+        }
     }
+    if (g_cover_count == 0) goto done; /* no surface at all */
 
-    g_ps.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-        g_ps.layer_shell, g_ps.surface, out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-        TR_PRIVACY_SURFACE_NS);
-    if (!g_ps.layer_surface) goto done;
-    zwlr_layer_surface_v1_add_listener(g_ps.layer_surface, &g_ls_listener, NULL);
-
-    zwlr_layer_surface_v1_set_anchor(g_ps.layer_surface,
-                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    /* Negative exclusive zone: reserve no space AND ignore every other
-       surface's exclusive zone, so the cover spans the full output (a plain 0
-       leaves the compositor's reserved bar strip — e.g. omarchy-bar's 26px —
-       visible on top of us). Full coverage is the whole point of the cover. */
-    zwlr_layer_surface_v1_set_exclusive_zone(g_ps.layer_surface, -1);
-    zwlr_layer_surface_v1_set_keyboard_interactivity(
-        g_ps.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-    zwlr_layer_surface_v1_set_size(g_ps.layer_surface, 0, 0);
-
-    wl_surface_commit(g_ps.surface);
-    for (int i = 0; i < 4 && !g_ps.configured; ++i) {
+    for (int i = 0; i < 8 && !ps_all_configured(); ++i) {
         if (wl_display_roundtrip(g_ps.display) < 0) goto done;
     }
-    if (!g_ps.configured) goto done;
 
-    /* Attach the first opaque buffer before handing the connection to the loop;
-       if we cannot, fail so a bare transparent surface is never mapped. */
-    if (!ps_render_tick()) goto done;
+    /* Attach the first opaque buffer on every configured cover before handing
+       the connection to the loop; if none could be attached, fail so a bare
+       transparent surface is never mapped. A cover that has not configured yet
+       is (re)painted by the loop once its configure arrives. */
+    bool any = false;
+    for (int i = 0; i < g_cover_count; ++i) {
+        if (ps_render_tick(&g_covers[i])) any = true;
+    }
+    if (!any) goto done;
 
     if (wl_display_flush(g_ps.display) < 0 && errno != EAGAIN) goto done;
 
@@ -807,6 +869,41 @@ int tr_privacy_surface_draw(const char *monitor) {
 
 done:
     if (rc != 0) ps_teardown();
+    return rc;
+}
+
+int tr_privacy_surface_draw(const char *monitor) {
+    if (!monitor || !monitor[0]) return -1;
+
+    pthread_mutex_lock(&g_ps_mu);
+    if (g_ps.active) { /* idempotent while a cover is up */
+        pthread_mutex_unlock(&g_ps_mu);
+        return 0;
+    }
+
+    const char *names[1] = { monitor };
+    int rc = ps_draw_common(names, 1);
+
+    pthread_mutex_unlock(&g_ps_mu);
+    return rc;
+}
+
+int tr_privacy_surface_draw_all(void) {
+    pthread_mutex_lock(&g_ps_mu);
+    if (g_ps.active) { /* idempotent while a cover is up */
+        pthread_mutex_unlock(&g_ps_mu);
+        return 0;
+    }
+
+    tr_hypr_mon_t mons[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
+    int n = tr_hypr_list_monitors(mons, TR_PRIVACY_SURFACE_MAX_OUTPUTS);
+    const char *names[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
+    int sel = (n > 0)
+                  ? tr_privacy_select_cover_outputs(mons, n, names,
+                                                    TR_PRIVACY_SURFACE_MAX_OUTPUTS)
+                  : 0;
+    int rc = ps_draw_common(names, sel);
+
     pthread_mutex_unlock(&g_ps_mu);
     return rc;
 }
@@ -818,6 +915,10 @@ void tr_privacy_surface_clear(void) {
     pthread_mutex_lock(&g_ps_mu);
     ps_teardown();
     pthread_mutex_unlock(&g_ps_mu);
+}
+
+void tr_privacy_surface_clear_all(void) {
+    tr_privacy_surface_clear();
 }
 
 void tr_privacy_surface_set_message(const char *tmpl, const tr_privacy_text_ctx_t *ctx) {

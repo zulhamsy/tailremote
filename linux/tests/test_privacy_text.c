@@ -1,6 +1,7 @@
 /* linux/tests/test_privacy_text.c */
 #include "host/tr_privacy_text.h"
 #include "panel/tr_privacy_surface_pure.h"
+#include "tr_hypr.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -217,6 +218,49 @@ static void test_physical_size(void) {
     assert(w == 0 && h == 100 && stride == 0);
 }
 
+static void test_select_cover_outputs(void) {
+    /* A monitor list mixing physical and headless (the streaming) outputs. */
+    tr_hypr_mon_t mons[5];
+    memset(mons, 0, sizeof mons);
+    snprintf(mons[0].name, sizeof mons[0].name, "%s", "eDP-1");
+    mons[0].headless = false;
+    snprintf(mons[1].name, sizeof mons[1].name, "%s", "HEADLESS-1");
+    mons[1].headless = true;
+    snprintf(mons[2].name, sizeof mons[2].name, "%s", "DP-2");
+    mons[2].headless = false;
+    snprintf(mons[3].name, sizeof mons[3].name, "%s", "HDMI-A-1");
+    mons[3].headless = false;
+    snprintf(mons[4].name, sizeof mons[4].name, "%s", "HEADLESS-2");
+    mons[4].headless = true;
+
+    /* Only the physical outputs, in list order. */
+    const char *out[8];
+    int n = tr_privacy_select_cover_outputs(mons, 5, out, 8);
+    assert(n == 3);
+    assert(strcmp(out[0], "eDP-1") == 0);
+    assert(strcmp(out[1], "DP-2") == 0);
+    assert(strcmp(out[2], "HDMI-A-1") == 0);
+
+    /* Capped safely: fewer slots than qualifying outputs; never writes past cap. */
+    n = tr_privacy_select_cover_outputs(mons, 5, out, 2);
+    assert(n == 2);
+    assert(strcmp(out[0], "eDP-1") == 0);
+    assert(strcmp(out[1], "DP-2") == 0);
+
+    /* A list of only headless outputs covers nothing. */
+    tr_hypr_mon_t only_headless[1];
+    memset(only_headless, 0, sizeof only_headless);
+    snprintf(only_headless[0].name, sizeof only_headless[0].name, "%s", "HEADLESS-1");
+    only_headless[0].headless = true;
+    assert(tr_privacy_select_cover_outputs(only_headless, 1, out, 8) == 0);
+
+    /* Degenerate inputs never read or write. */
+    assert(tr_privacy_select_cover_outputs(NULL, 5, out, 8) == 0);
+    assert(tr_privacy_select_cover_outputs(mons, 5, NULL, 8) == 0);
+    assert(tr_privacy_select_cover_outputs(mons, 0, out, 8) == 0);
+    assert(tr_privacy_select_cover_outputs(mons, 5, out, 0) == 0);
+}
+
 int main(void) {
     test_full_substitution();
     test_unknown_token_empty();
@@ -232,6 +276,7 @@ int main(void) {
     test_pick_free_buffer();
     test_clamp_scale();
     test_physical_size();
+    test_select_cover_outputs();
     puts("ok");
     return 0;
 }

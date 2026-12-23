@@ -99,14 +99,27 @@ static void ops_unblock_input(void) {
     tr_input_guard_release(&g_guard);
 }
 
+/* Cover every non-headless physical output. The controller still passes the
+   target monitor, but the cover is global: a bystander at any physical output
+   must see the message, not the live desktop. Best-effort (the caller ignores
+   the return and never fails activation). */
+static int ops_draw_surface(const char *monitor) {
+    (void)monitor;
+    return tr_privacy_surface_draw_all();
+}
+
+static void ops_clear_surface(void) {
+    tr_privacy_surface_clear_all();
+}
+
 const tr_privacy_ops_t tr_privacy_hypr_ops = {
     tr_hypr_list_monitors,
     tr_hypr_list_workspaces,
     ops_ensure_headless,
     tr_capture_remove_headless,
     tr_hypr_move_workspace,
-    tr_privacy_surface_draw,
-    tr_privacy_surface_clear,
+    ops_draw_surface,
+    ops_clear_surface,
     ops_active_workspace_id,
     ops_focus_workspace,
     ops_change_workspace_id,

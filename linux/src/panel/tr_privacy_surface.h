@@ -26,6 +26,14 @@ extern "C" {
  * A host-only symbol: it needs libwayland + the compiled layer-shell protocol. */
 int tr_privacy_surface_draw(const char *monitor);
 
+/* Map one cover per NON-HEADLESS output (via tr_hypr_list_monitors), so every
+ * physical display shows the message — a bystander at a secondary monitor must
+ * not keep seeing the live desktop. The headless output (the streamed capture)
+ * is never covered. All covers share one Wayland connection and one dispatch
+ * loop. Returns 0 when a cover was mapped for at least one output; non-zero
+ * when none could be. Idempotent while a cover is up. Host-only. */
+int tr_privacy_surface_draw_all(void);
+
 /* Set (or clear) the message drawn on the cover. `tmpl` is a raw template such
  * as "Remote session active\n{client} · since {since}"; placeholders are
  * resolved at paint time, so `{now}` stays live. `ctx` supplies the session
@@ -34,8 +42,14 @@ int tr_privacy_surface_draw(const char *monitor);
  * Host-only, like the rest of this module. */
 void tr_privacy_surface_set_message(const char *tmpl, const tr_privacy_text_ctx_t *ctx);
 
-/* Destroy the cover and close its Wayland connection. No-op when none exists. */
+/* Destroy the cover(s) and close the Wayland connection. No-op when none
+ * exists. */
 void tr_privacy_surface_clear(void);
+
+/* Destroy every mapped cover and close the shared connection. Equivalent to
+ * tr_privacy_surface_clear() (which already clears them all); kept as a named
+ * counterpart so the ops wiring reads symmetrically with draw_all. */
+void tr_privacy_surface_clear_all(void);
 
 #ifdef __cplusplus
 }

@@ -19,6 +19,7 @@ typedef struct {
     double queue_max_ms;
     double loss_rate;
     int blackout;
+    int shallow_loss;
     double wifi_jitter_period_ms;
     double wifi_jitter_stall_ms;
     double demand_bps;
@@ -281,6 +282,34 @@ static void sim_step_frame(sim_t *s, const sim_net_t *net, sim_sample_t *out)
 
         tailrtc_bwe_on_packet_sent(&s->bwe, seq, send_us, sz, 0);
 
+        if (net->shallow_loss) {
+            /* Shallow-buffer / loss-based bottleneck: flat OWD, no FIFO accumulation,
+             * excess-rate random drops instead of queue-overflow drops. */
+            if (net->blackout) {
+                s->rx_ring[seq & 4095u].valid = 0;
+                continue;
+            }
+            double drop_p = (send_bps > cap_bps) ? ((send_bps - cap_bps) / send_bps) : 0.0;
+            if (drop_p > 0.0 && rng_uniform(&s->rng) < drop_p) {
+                s->rx_ring[seq & 4095u].valid = 0;
+                continue;
+            }
+            if (net->loss_rate > 0.0 && rng_uniform(&s->rng) < net->loss_rate) {
+                s->rx_ring[seq & 4095u].valid = 0;
+                continue;
+            }
+            double jitter_ms = wifi_jitter_delay_ms(s, net, send_us);
+            int64_t recv_us = send_us +
+                              (int64_t)((net->prop_one_way_ms + jitter_ms) * 1000.0);
+            int next_inf = (s->inflight_tail + 1) & 8191;
+            if (next_inf != s->inflight_head) {
+                s->inflight[s->inflight_tail].seq = seq;
+                s->inflight[s->inflight_tail].recv_us = recv_us;
+                s->inflight_tail = next_inf;
+            }
+            continue;
+        }
+
         if (s->queue_drain_us < send_us) s->queue_drain_us = send_us;
         int64_t q_wait_us = s->queue_drain_us - send_us;
         int64_t ser_us = (int64_t)(((double)sz * 8.0 * 1e6) / cap_bps);
@@ -308,9 +337,11 @@ static void sim_step_frame(sim_t *s, const sim_net_t *net, sim_sample_t *out)
         }
     }
 
-    s->cur_queue_ms = (s->queue_drain_us > s->now_us)
-        ? (double)(s->queue_drain_us - s->now_us) / 1000.0
-        : 0.0;
+    s->cur_queue_ms = net->shallow_loss
+        ? 0.0
+        : ((s->queue_drain_us > s->now_us)
+            ? (double)(s->queue_drain_us - s->now_us) / 1000.0
+            : 0.0);
 
     /* 4. Deliver arrivals to receiver and emit TWCC feedback if due */
     while (s->inflight_head != s->inflight_tail) {
@@ -370,6 +401,7 @@ typedef enum {
     NET_BUFFERBLOAT_LOSS,
     NET_TUNNEL_BLACKOUT,
     NET_HIGH_RTT_MILD_LOSS,
+    NET_LOSS_SHALLOW_BOTTLENECK,
     NET_COUNT
 } net_regime_t;
 
@@ -389,6 +421,7 @@ static const char *net_name(net_regime_t r)
     case NET_BUFFERBLOAT_LOSS:   return "BUFFERBLOAT_LOSS";
     case NET_TUNNEL_BLACKOUT:    return "TUNNEL_BLACKOUT";
     case NET_HIGH_RTT_MILD_LOSS: return "HIGH_RTT_MILD_LOSS";
+    case NET_LOSS_SHALLOW_BOTTLENECK: return "LOSS_SHALLOW_BOTTLENECK";
     default:                     return "UNKNOWN";
     }
 }
@@ -411,16 +444,18 @@ static void pick_net_regime(uint64_t *rng, net_regime_t prev,
     if (prev == NET_TUNNEL_BLACKOUT || prev == NET_BUFFERBLOAT_LOSS || prev == NET_NARROW_BOTTLENECK) {
         r = (u < 0.55) ? NET_CLEAN : (net_regime_t)(rng_next(rng) % NET_COUNT);
     } else {
-        if (u < 0.28) r = NET_CLEAN;
-        else if (u < 0.44) r = NET_WIFI_JITTER;
-        else if (u < 0.54) r = NET_WIFI_BURST_JITTER;
-        else if (u < 0.70) r = NET_NARROW_BOTTLENECK;
-        else if (u < 0.82) r = NET_BUFFERBLOAT_LOSS;
-        else if (u < 0.91) r = NET_TUNNEL_BLACKOUT;
-        else r = NET_HIGH_RTT_MILD_LOSS;
+        if (u < 0.252) r = NET_CLEAN;
+        else if (u < 0.396) r = NET_WIFI_JITTER;
+        else if (u < 0.486) r = NET_WIFI_BURST_JITTER;
+        else if (u < 0.630) r = NET_NARROW_BOTTLENECK;
+        else if (u < 0.738) r = NET_BUFFERBLOAT_LOSS;
+        else if (u < 0.819) r = NET_TUNNEL_BLACKOUT;
+        else if (u < 0.900) r = NET_HIGH_RTT_MILD_LOSS;
+        else r = NET_LOSS_SHALLOW_BOTTLENECK;
     }
 
     net->blackout = 0;
+    net->shallow_loss = 0;
     net->loss_rate = 0.0;
     net->wifi_jitter_period_ms = 0.0;
     net->wifi_jitter_stall_ms = 0.0;
@@ -469,6 +504,12 @@ static void pick_net_regime(uint64_t *rng, net_regime_t prev,
         net->cap_bps = rng_range(rng, 15e6, 25e6);
         net->prop_one_way_ms = rng_range(rng, 65.0, 100.0);
         net->loss_rate = rng_range(rng, 0.005, 0.015);
+        *out_dur_s = rng_range(rng, 8.0, 14.0);
+        break;
+    case NET_LOSS_SHALLOW_BOTTLENECK:
+        net->cap_bps = rng_range(rng, 6e6, 10e6);
+        net->prop_one_way_ms = rng_range(rng, 2.0, 6.0);
+        net->shallow_loss = 1;
         *out_dur_s = rng_range(rng, 8.0, 14.0);
         break;
     default:
@@ -525,6 +566,7 @@ static int run_trajectory(uint64_t seed, double total_sec)
     double clean_active_s = 0.0;
     double q_high_s = 0.0;
     double heavy_loss_s = 0.0;
+    double shallow_active_s = 0.0;
     uint32_t heavy_loss_start_tgt = 0;
     int needs_liveness = 0;
     double liveness_clean_s = 0.0;
@@ -544,6 +586,7 @@ static int run_trajectory(uint64_t seed, double total_sec)
             clean_active_s = 0.0;
             heavy_loss_s = 0.0;
             uncongested_idle_s = 0.0;
+            shallow_active_s = 0.0;
         }
         src_rem -= dt;
         if (src_rem <= 0.0) {
@@ -661,6 +704,27 @@ static int run_trajectory(uint64_t seed, double total_sec)
             }
         } else {
             liveness_clean_s = 0.0;
+        }
+
+        /* Invariant 2c: shallow-buffer loss-based bottleneck must not overshoot its cap */
+        if (cur_net == NET_LOSS_SHALLOW_BOTTLENECK && cur_src == SRC_ACTIVE_4K) {
+            shallow_active_s += dt;
+            if (shallow_active_s >= 4.5) {
+                double enc_bps = 0.80 * net.vbr_fill * (double)smp.target_bps;
+                double eff_bps = (enc_bps < net.demand_bps) ? enc_bps : net.demand_bps;
+                if (eff_bps > 1.25 * net.cap_bps) {
+                    fprintf(stderr,
+                            "[FAIL] seed=%llu fps=%d t=%.2fs INV2_SHALLOW_OVERSHOOT [%s->%s / %s->%s] "
+                            "eff=%.2fM > 1.25*cap=%.2fM (tgt=%.2fM dem=%.2fM fill=%.2f)\n",
+                            (unsigned long long)seed, fps, t_s,
+                            net_name(prev_net), net_name(cur_net), src_name(prev_src), src_name(cur_src),
+                            eff_bps / 1e6, 1.25 * net.cap_bps / 1e6, smp.target_bps / 1e6,
+                            net.demand_bps / 1e6, net.vbr_fill);
+                    return 1;
+                }
+            }
+        } else {
+            shallow_active_s = 0.0;
         }
     }
     return 0;

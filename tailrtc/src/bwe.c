@@ -17,6 +17,8 @@
 #define BWE_OVERUSE_TIME_MS    85.0
 #define BWE_ACK_WINDOW_US      350000LL
 #define BWE_FAST_ACK_WINDOW_US 120000LL
+#define BWE_GOODPUT_WINDOW_US  3000000LL
+#define BWE_GOODPUT_BUCKET_US  250000LL
 #define BWE_SENT_BUCKET_US     20000LL
 #define BWE_OWD_WIN_US         10000000LL
 #define BWE_LOSS_HOLD_US       1500000LL
@@ -388,17 +390,66 @@ static void burst_add_packet(tailrtc_bwe_t *bwe, int64_t send_us, int64_t recv_u
     bwe->cur_burst.last_recv_us = recv_us;
 }
 
+static void goodput_estimator_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t acked_bytes)
+{
+    if (acked_bytes > 0u) {
+        if (bwe->goodput_first_us == 0) {
+            bwe->goodput_first_us = now_us;
+        }
+        if (bwe->goodput_count > 0u &&
+            now_us >= bwe->goodput_bucket_start_us &&
+            (now_us - bwe->goodput_bucket_start_us) < BWE_GOODPUT_BUCKET_US) {
+            size_t last = (bwe->goodput_head + TAILRTC_BWE_GOODPUT_SLOTS - 1u) % TAILRTC_BWE_GOODPUT_SLOTS;
+            bwe->goodput_ring[last].bytes += acked_bytes;
+            bwe->goodput_ring[last].time_us = now_us;
+        } else {
+            bwe->goodput_ring[bwe->goodput_head].time_us = now_us;
+            bwe->goodput_ring[bwe->goodput_head].bytes = acked_bytes;
+            bwe->goodput_head = (bwe->goodput_head + 1u) % TAILRTC_BWE_GOODPUT_SLOTS;
+            if (bwe->goodput_count < TAILRTC_BWE_GOODPUT_SLOTS) bwe->goodput_count++;
+            bwe->goodput_bucket_start_us = now_us;
+        }
+    }
+
+    if (bwe->goodput_first_us == 0 || now_us <= bwe->goodput_first_us) {
+        bwe->goodput_bps = 0.0;
+        return;
+    }
+    int64_t win_start_us = now_us - BWE_GOODPUT_WINDOW_US;
+    uint64_t sum_bytes = 0u;
+    for (size_t i = 0; i < bwe->goodput_count; i++) {
+        int64_t t = bwe->goodput_ring[i].time_us;
+        if (t > win_start_us && t <= now_us) sum_bytes += bwe->goodput_ring[i].bytes;
+    }
+    if (sum_bytes == 0u) {
+        bwe->goodput_bps = 0.0;
+        return;
+    }
+    int64_t span_us = now_us - bwe->goodput_first_us;
+    if (span_us < 40000LL) span_us = 40000LL;
+    if (span_us > BWE_GOODPUT_WINDOW_US) span_us = BWE_GOODPUT_WINDOW_US;
+    bwe->goodput_bps = ((double)sum_bytes * 8.0 * 1e6) / (double)span_us;
+}
+
 static void ack_estimator_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t acked_bytes)
 {
-    if (acked_bytes == 0u) return;
-    bwe->ack_ring[bwe->ack_head].time_us = now_us;
-    bwe->ack_ring[bwe->ack_head].bytes = acked_bytes;
-    bwe->ack_head = (bwe->ack_head + 1u) % TAILRTC_BWE_ACK_WINDOW;
-    if (bwe->ack_count < TAILRTC_BWE_ACK_WINDOW) bwe->ack_count++;
-    rate_window_estimate(bwe->ack_ring, bwe->ack_count, now_us,
-                         BWE_ACK_WINDOW_US, 1, &bwe->acked_bps);
-    rate_window_estimate(bwe->ack_ring, bwe->ack_count, now_us,
-                         BWE_FAST_ACK_WINDOW_US, 0, &bwe->fast_acked_bps);
+    if (acked_bytes > 0u) {
+        bwe->ack_ring[bwe->ack_head].time_us = now_us;
+        bwe->ack_ring[bwe->ack_head].bytes = acked_bytes;
+        bwe->ack_head = (bwe->ack_head + 1u) % TAILRTC_BWE_ACK_WINDOW;
+        if (bwe->ack_count < TAILRTC_BWE_ACK_WINDOW) bwe->ack_count++;
+        rate_window_estimate(bwe->ack_ring, bwe->ack_count, now_us,
+                             BWE_ACK_WINDOW_US, 1, &bwe->acked_bps);
+        rate_window_estimate(bwe->ack_ring, bwe->ack_count, now_us,
+                             BWE_FAST_ACK_WINDOW_US, 0, &bwe->fast_acked_bps);
+    } else if (bwe->ack_count > 0u) {
+        size_t last = (bwe->ack_head + TAILRTC_BWE_ACK_WINDOW - 1u) % TAILRTC_BWE_ACK_WINDOW;
+        if ((now_us - bwe->ack_ring[last].time_us) > BWE_ACK_WINDOW_US) {
+            bwe->acked_bps = 0.0;
+            bwe->fast_acked_bps = 0.0;
+        }
+    }
+    goodput_estimator_update(bwe, now_us, acked_bytes);
 }
 
 static void owd_update(tailrtc_bwe_t *bwe, int64_t now_us, int64_t fb_min_owd_us)
@@ -583,6 +634,11 @@ static void aimd_update(tailrtc_bwe_t *bwe, int64_t now_us)
             bwe->had_overuse = 0;
         }
         if (dt_sec >= 0.02) {
+            if (bwe->acked_bps <= 0.0) {
+                /* No demonstrated delivery: freeze upward growth. */
+                bwe->last_rate_update_us = now_us;
+                return;
+            }
             int64_t near_max_us = (bwe->qdelay_ms < 25.0 && bwe->last_loss_rate < 0.05) ? 350000LL : 750000LL;
             int near_max = (bwe->had_overuse && bwe->last_decrease_us > 0 &&
                             (now_us - bwe->last_decrease_us) < near_max_us);
@@ -605,18 +661,22 @@ static void aimd_update(tailrtc_bwe_t *bwe, int64_t now_us)
             }
 
             if (bwe->acked_bps > 0.0) {
-                double clean_cap = (4.0 - 2.25 * wan_t) * bwe->acked_bps + (2000000.0 - 1000000.0 * wan_t);
-                double low_rate_cap = 4.0 * bwe->acked_bps + 2000000.0;
+                double cap_ref = (bwe->goodput_first_us > 0 &&
+                                  (now_us - bwe->goodput_first_us) >= 1000000LL &&
+                                  bwe->goodput_bps > 0.0)
+                    ? bwe->goodput_bps : bwe->acked_bps;
+                double clean_cap = (3.85 - 2.10 * wan_t) * cap_ref + (1500000.0 - 500000.0 * wan_t);
+                double low_rate_cap = 3.85 * cap_ref + 1500000.0;
                 if (low_rate_cap > 12000000.0) low_rate_cap = 12000000.0;
                 if (clean_cap < low_rate_cap) clean_cap = low_rate_cap;
                 double app_cap;
                 if (!bwe->had_overuse && bwe->last_loss_rate < 0.05) {
                     app_cap = clean_cap;
                 } else if (bwe->last_loss_rate < 0.06) {
-                    double post_cap = 2.25 * bwe->acked_bps + 1000000.0;
+                    double post_cap = 2.25 * cap_ref + 1000000.0;
                     app_cap = (post_cap < clean_cap) ? post_cap : clean_cap;
                 } else {
-                    app_cap = 1.50 * bwe->acked_bps + 500000.0;
+                    app_cap = 1.50 * cap_ref + 500000.0;
                 }
                 if (next_bps > app_cap) {
                     next_bps = (app_cap > (double)bwe->delay_target_bps)
@@ -705,12 +765,15 @@ static void loss_controller_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t 
             } else if ((now_us - bwe->loss_clean_since_us) < BWE_LOSS_HOLD_US ||
                        bwe->qdelay_ms >= 85.0) {
                 bwe->last_loss_recover_us = now_us;
-            } else {
+            } else if (bwe->goodput_bps > 0.0 || bwe->acked_bps > 0.0) {
                 double dt_sec = (double)(now_us - bwe->last_loss_recover_us) / 1e6;
                 if (dt_sec < 0.0) dt_sec = 0.0;
                 if (dt_sec > 1.0) dt_sec = 1.0;
                 if (dt_sec > 0.0) {
                     double recovered = (double)bwe->loss_target_bps * pow(1.35, dt_sec) + 350000.0 * dt_sec;
+                    double recover_cap = 3.85 * fmax(bwe->goodput_bps, bwe->acked_bps) + 1500000.0;
+                    double recover_ceil = fmax(recover_cap, (double)bwe->loss_target_bps);
+                    if (recovered > recover_ceil) recovered = recover_ceil;
                     bwe->loss_target_bps = clamp_u32(recovered, bwe->min_bps, bwe->max_bps);
                     bwe->last_loss_recover_us = now_us;
                 }

@@ -1623,6 +1623,98 @@ static void test_loss_based_bottleneck_low_delay(void)
     CHECK(res.post_loss < 0.05);
 }
 
+/* One clean feedback window at `demand_bps` for `window_us`, no loss. */
+static void feed_clean_bps_window(tailrtc_bwe_t *bwe, uint16_t *seq, int64_t *send_us,
+                                  uint8_t *fb_cnt, double demand_bps, int64_t window_us)
+{
+    double bytes_d = demand_bps * (double)window_us / 8.0e6;
+    uint32_t npkts = (uint32_t)(bytes_d / 1250.0 + 0.5);
+    if (npkts == 0u) npkts = 1u;
+    if (npkts > 128u) npkts = 128u;
+    int64_t recv_us[128];
+    uint8_t lost[128];
+    memset(lost, 0, sizeof(lost));
+    uint16_t base = *seq;
+    int64_t recv0 = *send_us + 20000LL;
+    uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
+    for (uint32_t k = 0; k < npkts; k++) {
+        int64_t pkt_send = *send_us + (int64_t)k * window_us / (int64_t)npkts;
+        tailrtc_bwe_on_packet_sent(bwe, (*seq)++, pkt_send, 1250u, 0);
+        recv_us[k] = pkt_send + 20000LL;
+    }
+    uint8_t pkt[512];
+    size_t plen = build_twcc_lossy(pkt, base, (uint16_t)npkts, ref_64ms, (*fb_cnt)++, lost, recv_us);
+    uint32_t out_bps = 0;
+    CHECK(tailrtc_bwe_on_twcc_feedback(bwe, pkt, plen, *send_us + window_us, &out_bps) >= 0);
+    *send_us += window_us;
+}
+
+/* One TWCC feedback for an already-acked packet (RL chunk sym=3, no delta) -> 0 new acked bytes. */
+static void feed_zero_ack(tailrtc_bwe_t *bwe, uint16_t seq, int64_t now_us, uint8_t *fb_cnt)
+{
+    uint8_t pkt[32];
+    memset(pkt, 0, sizeof(pkt));
+    size_t pos = build_twcc_header(pkt, seq, 1u, 0u, (*fb_cnt)++);
+    wr_be16(pkt + pos, (uint16_t)((3u << 13) | 1u)); /* RL chunk, sym=3 (received, no delta) */
+    pos += 2;
+    pos = finalize_twcc(pkt, pos);
+    uint32_t out_bps = 0;
+    CHECK(tailrtc_bwe_on_twcc_feedback(bwe, pkt, pos, now_us, &out_bps) >= 0);
+}
+
+static void test_idle_goodput_cap_prevents_unacked_ramp(void)
+{
+    /* Part A: bursty low-rate static screen must not ramp target_bps above 10.5 Mbps. */
+    {
+        tailrtc_bwe_t bwe;
+        tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+        uint16_t seq = 1u;
+        int64_t send_us = 1000000LL;
+        uint8_t fb_cnt = 0;
+
+        /* 1.2 s static 1.2 Mbps. */
+        for (int t = 0; t < 24; t++) {
+            feed_clean_bps_window(&bwe, &seq, &send_us, &fb_cnt, 1.2e6, 50000LL);
+        }
+        /* 8 cycles of 200 ms 6 Mbps burst + 1.3 s 1.2 Mbps static. */
+        for (int c = 0; c < 8; c++) {
+            for (int t = 0; t < 4; t++) {
+                feed_clean_bps_window(&bwe, &seq, &send_us, &fb_cnt, 6.0e6, 50000LL);
+            }
+            for (int t = 0; t < 26; t++) {
+                feed_clean_bps_window(&bwe, &seq, &send_us, &fb_cnt, 1.2e6, 50000LL);
+            }
+        }
+        CHECK(bwe.target_bps <= 10500000u);
+    }
+
+    /* Part B: 3.25 s of zero-ack feedback decays acked_bps/goodput_bps and freezes growth. */
+    {
+        tailrtc_bwe_t bwe;
+        tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+        uint16_t seq = 1u;
+        int64_t send_us = 1000000LL;
+        uint8_t fb_cnt = 0;
+
+        for (int round = 0; round < 36; round++) {
+            feed_clean_10mbps_batch(&bwe, &seq, &send_us, &fb_cnt);
+        }
+        CHECK(bwe.target_bps >= 12000000u);
+        CHECK(bwe.target_bps < 22000000u);
+
+        uint16_t acked_seq = (uint16_t)(seq - 1u); /* already reported received */
+        uint32_t settled_bps = 0;
+        for (int r = 0; r < 13; r++) {
+            send_us += 250000LL;
+            feed_zero_ack(&bwe, acked_seq, send_us, &fb_cnt);
+            if (r == 2) settled_bps = bwe.target_bps;
+        }
+        CHECK(bwe.acked_bps == 0.0);
+        CHECK(bwe.goodput_bps == 0.0);
+        CHECK(bwe.target_bps == settled_bps);
+    }
+}
+
 int main(void)
 {
     test_twcc_malformed_and_truncated();
@@ -1642,6 +1734,7 @@ int main(void)
     test_loss_hysteresis_no_snap_and_clean_recovery();
     test_loss_responsive_moderate_loss_and_sparse_guard();
     test_loss_based_bottleneck_low_delay();
+    test_idle_goodput_cap_prevents_unacked_ramp();
     printf("test_bwe: PASS\n");
     return 0;
 }

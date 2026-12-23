@@ -11,6 +11,7 @@
 #define TAILRTC_BWE_FB_MASK  (TAILRTC_BWE_FB_WIN - 1u)
 #define TAILRTC_BWE_TREND_WINDOW 20u
 #define TAILRTC_BWE_ACK_WINDOW 64u
+#define TAILRTC_BWE_GOODPUT_SLOTS 16u
 
 typedef enum {
     TAILRTC_BW_NORMAL = 0,
@@ -101,6 +102,14 @@ typedef struct tailrtc_bwe_s {
     size_t ack_count;
     double acked_bps;
     double fast_acked_bps;
+
+    /* 3 s sustained goodput estimator (16 x 250 ms buckets) */
+    tailrtc_bwe_ack_sample_t goodput_ring[TAILRTC_BWE_GOODPUT_SLOTS];
+    size_t goodput_head;
+    size_t goodput_count;
+    int64_t goodput_bucket_start_us;
+    int64_t goodput_first_us;
+    double goodput_bps;
 
     /* Relative one-way queuing delay tracker (2-bucket windowed min-OWD) */
     int has_owd;

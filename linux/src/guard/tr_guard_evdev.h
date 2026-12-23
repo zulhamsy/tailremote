@@ -75,8 +75,8 @@ int tr_guard_evdev_hotplug_fd(const tr_guard_evdev_t *ev);
 /* Drain pending hotplug events and grab newly attached physical devices. */
 void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev);
 
-/* Human-readable reason for the last partial/failed grab (names of refused
-   nodes), or an empty string. Never NULL. */
+/* Human-readable reason for the last partial/failed grab: the comma-separated
+   names of refused nodes, or an empty string. Never NULL. */
 const char *tr_guard_evdev_last_error(const tr_guard_evdev_t *ev);
 
 #ifdef __cplusplus

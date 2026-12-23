@@ -225,6 +225,7 @@ static void test_partial_is_degraded(void) {
     fake_reset();
     fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, 0);
     fake_node(1, "/dev/input/event1", "busyboard", 0x03, true, false, -1);
+    fake_node(2, "/dev/input/event2", "busy2", 0x03, false, true, -1);
 
     tr_guard_evdev_t *ev = tr_guard_evdev_new(&k_fake_ops);
     assert(ev != NULL);
@@ -232,7 +233,8 @@ static void test_partial_is_degraded(void) {
     char reply[TR_GUARD_REPLY_CAP];
     assert(tr_guard_command("GRAB\n", ev, reply, sizeof(reply)) == 0);
     assert(strncmp(reply, "OK DEGRADED ", 12) == 0);
-    assert(strstr(reply, "busyboard") != NULL);
+    /* Refused names are comma-separated on the wire. */
+    assert(strstr(reply, "busyboard,busy2") != NULL);
     assert(tr_guard_evdev_grabbed(ev));
 
     tr_guard_evdev_free(ev);

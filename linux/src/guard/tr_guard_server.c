@@ -1,6 +1,7 @@
 #include "guard/tr_guard_server.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -98,8 +99,10 @@ static bool tr_fd_is_connected(int fd) {
     return getpeername(fd, (struct sockaddr *)&ss, &len) == 0;
 }
 
-/* Gate one caller and serve its requests until EOF. Releases the grab when the
-   peer goes away so a crashed host cannot leave physical input dead. */
+/* Gate one caller and serve its requests until EOF. Polls the client and the
+   evdev hotplug fd together so devices attached mid-session are grabbed while
+   the connection is held. Releases the grab when the peer goes away so a
+   crashed host cannot leave physical input dead. */
 static int tr_serve_connection(int fd, tr_guard_evdev_t *ev) {
     uid_t (*seat_uid)(void) = (g_active_seat_uid != NULL) ? g_active_seat_uid : tr_guard_active_seat_uid;
     if (!tr_guard_verify_peer(tr_guard_peer_uid(fd), seat_uid())) {
@@ -109,13 +112,44 @@ static int tr_serve_connection(int fd, tr_guard_evdev_t *ev) {
     char buf[TR_GUARD_READ_CAP];
     size_t len = 0;
     for (;;) {
+        const int hotplug_fd = tr_guard_evdev_hotplug_fd(ev);
+
+        struct pollfd fds[2];
+        nfds_t nfds = 0;
+        fds[nfds].fd = fd;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        const nfds_t client_idx = nfds++;
+        nfds_t hotplug_idx = (nfds_t)-1;
+        if (hotplug_fd >= 0) {
+            fds[nfds].fd = hotplug_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            hotplug_idx = nfds++;
+        }
+
+        const int ready = poll(fds, nfds, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            tr_guard_evdev_ungrab(ev);
+            break;
+        }
+
+        if (hotplug_idx != (nfds_t)-1 && (fds[hotplug_idx].revents & POLLIN)) {
+            tr_guard_evdev_grab_new(ev);
+        }
+
+        if ((fds[client_idx].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+            continue;
+        }
+
         const ssize_t n = read(fd, buf + len, sizeof(buf) - len);
         if (n == 0) {
             tr_guard_evdev_ungrab(ev); /* peer EOF: host is gone */
             break;
         }
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             tr_guard_evdev_ungrab(ev);
             break;
         }

@@ -150,7 +150,8 @@ static bool ev_is_grabbed_path(const tr_guard_evdev_t *ev, const char *path) {
 
 /* Append a refused node to last_error. The device name is preferred; a nameless
    (or undescribed) node falls back to its devnode path so the label is never
-   empty. */
+   empty. Names are comma-joined: device names commonly contain spaces, so a
+   comma is the only unambiguous separator for the wire DEGRADED list. */
 static void ev_record_refused(tr_guard_evdev_t *ev, const char *fallback_path,
                               const tr_guard_device_t *dev) {
     const char *label = (dev != NULL && dev->name[0] != '\0') ? dev->name : fallback_path;
@@ -158,7 +159,7 @@ static void ev_record_refused(tr_guard_evdev_t *ev, const char *fallback_path,
     const size_t used = strlen(ev->last_error);
     if (used < TR_GUARD_LAST_ERROR_CAP - 1) {
         snprintf(ev->last_error + used, TR_GUARD_LAST_ERROR_CAP - used,
-                 "%s%s", used ? " " : "", label);
+                 "%s%s", used ? "," : "", label);
     }
 }
 

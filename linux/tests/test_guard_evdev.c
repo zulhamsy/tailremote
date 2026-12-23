@@ -261,6 +261,9 @@ static void test_grab_new_records_refusals(void) {
     assert(strstr(err, "hotplug-kbd") != NULL);          /* refused, named */
     assert(strstr(err, "/dev/input/event9") != NULL);    /* unopenable, named */
     assert(strstr(err, "uinput-remote") == NULL);        /* filtered, silent */
+    /* Refused names are comma-joined so the wire DEGRADED list is unambiguous
+       even when a device name contains spaces. */
+    assert(strstr(err, "hotplug-kbd,/dev/input/event9") != NULL);
     assert(tr_guard_evdev_grabbed(ev));                  /* original grab kept */
 
     tr_guard_evdev_ungrab(ev);

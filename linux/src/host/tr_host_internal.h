@@ -8,6 +8,7 @@
 #include "tr_capture.h"
 #include "tr_encoder.h"
 #include "tr_privacy.h"
+#include "tr_lock.h"
 #include "tailhttp/tailhttp.h"
 #include "tr_input.h"
 #include "tr_json.h"
@@ -113,6 +114,9 @@ struct tr_host {
     tr_ts_status_t ts;
     tr_omarchy_theme_t omarchy;
     tr_sleep_inhibit_t sleep_inhibit;
+    tr_lock_mode_t lock_mode;   /* loaded once at create; immutable after */
+    /* The fields below are touched only by the reaper thread. */
+    tr_lock_state_t lock_state;
     tr_privacy_t privacy;
     tr_update_info_t update;
     bool update_launching;
@@ -166,6 +170,9 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);
 void tr_host_reap_stale_sessions(tr_host_t *host);
+/* Reaper-thread only: advance the lock-on-disconnect state machine one tick.
+   Runs only on the reap path, so a stop/restart/upgrade never locks. */
+void tr_host_lock_tick(tr_host_t *host);
 
 /* tr_host_http.c */
 void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req,

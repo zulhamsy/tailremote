@@ -62,3 +62,33 @@ bool tr_lock_should_fire(tr_lock_mode_t mode, bool locked_at_arm) {
         default:              return false;
     }
 }
+
+bool tr_lock_needs_snapshot(const tr_lock_state_t *st, tr_lock_mode_t mode,
+                            bool any_connected) {
+    return st && mode == TR_LOCK_RESTORE && !st->was_any && any_connected;
+}
+
+tr_lock_action_t tr_lock_step(tr_lock_state_t *st, tr_lock_mode_t mode,
+                              bool any_connected, uint64_t now_ms,
+                              uint64_t debounce_ms, bool locked_now) {
+    if (!st) return TR_LOCK_ACT_NONE;
+
+    if (!st->was_any && any_connected) {           /* first connected of the group */
+        st->was_any = true;
+        st->pending = false;
+        st->locked_at_arm = (mode == TR_LOCK_RESTORE) ? locked_now : false;
+    } else if (st->was_any && !any_connected) {    /* last one left -> grace window */
+        st->was_any = false;
+        st->pending = true;
+        st->pending_ms = now_ms;
+    } else if (st->pending && any_connected) {      /* reconnected inside the window */
+        st->pending = false;
+        st->was_any = true;
+    }
+
+    if (st->pending && !any_connected && (now_ms - st->pending_ms) >= debounce_ms) {
+        st->pending = false;
+        if (tr_lock_should_fire(mode, st->locked_at_arm)) return TR_LOCK_ACT_FIRE;
+    }
+    return TR_LOCK_ACT_NONE;
+}

@@ -472,6 +472,33 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
     }
 }
 
+/* Advance the lock-on-disconnect state machine one reaper tick. This runs only
+   on the reap path (after the privacy release), never from tr_host_stop, so a
+   host stop/restart/upgrade can never lock the machine. The lock state is
+   snapshotted (RESTORE only) at the first connected session of a group, and the
+   lock is fired after the debounce on the last disconnect. Detection and firing
+   spawn subprocesses, so they run with host->mu released. `lock_state` is
+   reaper-thread-owned and `lock_mode` is immutable after create. */
+void tr_host_lock_tick(tr_host_t *host) {
+    if (!host) return;
+
+    pthread_mutex_lock(&host->mu);
+    bool any = host_any_session_connected_locked(host);
+    tr_lock_mode_t mode = host->lock_mode;
+    pthread_mutex_unlock(&host->mu);
+
+    uint64_t now = tr_host_now_ms();
+    bool locked_now =
+        tr_lock_needs_snapshot(&host->lock_state, mode, any) ? tr_lock_is_locked() : false;
+    tr_lock_action_t act = tr_lock_step(&host->lock_state, mode, any, now,
+                                        TR_LOCK_DEBOUNCE_MS, locked_now);
+    if (act == TR_LOCK_ACT_FIRE && !tr_lock_is_locked()) {
+        if (!tr_lock_fire()) {
+            fprintf(stderr, "tailremote: lock: no locker available; skipping lock-on-disconnect\n");
+        }
+    }
+}
+
 static bool refresh_tailscale_state(tr_host_t *host, bool force_query) {
     if (!host || host->cfg.direct_mode) return false;
 
@@ -646,6 +673,9 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_unlock(&host->reaper_mu);
 
         tr_host_reap_stale_sessions(host);
+        /* Runs only on this reap path (which already released privacy), never
+           from tr_host_stop, so restart/upgrade never locks the machine. */
+        tr_host_lock_tick(host);
         cleanup_idle_virtual_display(host);
         uint64_t now = tr_host_now_ms();
         bool periodic_check = (now >= last_ts_check_ms && (now - last_ts_check_ms) >= 30000ULL);
@@ -718,6 +748,9 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_condattr_destroy(&cv_attr);
     tr_sleep_inhibit_init(&host->sleep_inhibit);
     tr_privacy_init(&host->privacy, &tr_privacy_hypr_ops);
+    char lock_mode_str[16];
+    tr_settings_load_lock_on_disconnect(lock_mode_str, sizeof lock_mode_str);
+    host->lock_mode = tr_lock_parse_mode(lock_mode_str);
     host->transfer = tr_transfer_create();
     host->input = tr_input_create();
     tr_omarchy_read_theme(&host->omarchy);

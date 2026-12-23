@@ -744,8 +744,13 @@ int tr_host_start(tr_host_t *host) {
         if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
             tr_privacy_marker_present(mpath)) {
             /* Clear the marker only when recovery fully restored the display;
-               otherwise keep it so a later start retries. */
-            if (tr_privacy_recover(&host->privacy, host->vdisp.name) == 0) {
+               otherwise keep it so a later start retries. The exclude must be
+               the host's own capture headless so recovery can never remove it:
+               the headless is created below, so at this point its name is only
+               known when a previous run recorded one; otherwise fall back to the
+               default name tr_capture_ensure_headless uses when given none. */
+            const char *exclude = host->vdisp.name[0] ? host->vdisp.name : "TAILREMOTE";
+            if (tr_privacy_recover(&host->privacy, exclude) == 0) {
                 tr_privacy_marker_set(mpath, false);
             }
         }

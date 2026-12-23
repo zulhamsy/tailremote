@@ -113,6 +113,18 @@ host at a non-default socket with `TAILREMOTE_GUARD_SOCKET`.
   released. Idle-lock is inhibited; the manual-lock edge is the remote user's own
   choice.
 
+#### Accepted deviations
+
+- **No idle-exit.** The guard holds the connection open for as long as physical
+  input must stay blocked and releases the grab on peer EOF, so it never needs to
+  time out an idle session. The held-connection/EOF design makes an idle-exit
+  redundant.
+- **Refused hotplug devices are logged, not pushed.** A device attached
+  mid-session whose `EVIOCGRAB` is refused is recorded and written to the journal
+  (`tailremote-guard: refused hotplug device ...`); it is also folded into the
+  wire `DEGRADED` list (`GRAB` reply and `STATUS`) for the host to read. It is not
+  pushed to the client as an unsolicited line — that is a deferred enhancement.
+
 `tailremote-guard` is **Linux / Hyprland-only** and only engages while
 `privacyHidePhysical` is on.
 

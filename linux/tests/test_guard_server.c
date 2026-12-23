@@ -237,6 +237,11 @@ static void test_partial_is_degraded(void) {
     assert(strstr(reply, "busyboard,busy2") != NULL);
     assert(tr_guard_evdev_grabbed(ev));
 
+    /* STATUS must report the partial block, not a clean GRABBED. */
+    assert(tr_guard_command("STATUS\n", ev, reply, sizeof(reply)) == 0);
+    assert(strncmp(reply, "DEGRADED ", 9) == 0);
+    assert(strstr(reply, "busyboard,busy2") != NULL);
+
     tr_guard_evdev_free(ev);
 }
 

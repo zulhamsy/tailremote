@@ -230,7 +230,6 @@ static void on_rtc_datachannel_open(void *userdata, const char *label) {
     tr_host_media_on_datachannel_open((tr_session_t *)userdata, label);
 }
 
-/* Stub: implement after the failing test is confirmed. */
 void tr_host_media_send_clipboard_text(tr_session_t *s, const uint8_t *text, size_t len) {
     if (!s || !s->rtc) return;
 

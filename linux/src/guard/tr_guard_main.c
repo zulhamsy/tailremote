@@ -46,9 +46,11 @@ static tr_guard_evdev_t *g_ev = NULL;
 
 /* Root-only test/debug override: when TAILREMOTE_GUARD_ACTIVE_SEAT_UID is set to
    a non-negative integer, pin the seat-owner uid the accept gate checks against
-   (via the existing tr_guard_server seam). A system service's environment is
-   root-owned, so a local user cannot inject it; it lets the integration test run
-   on a seatless host. Unset in production. */
+   (via the existing tr_guard_server seam). Honored only under
+   --no-socket-activation (the standalone/integration-test mode), so the
+   production socket-activated daemon has no seat-gate override surface: a
+   system service's environment is root-owned, but keeping the knob off the
+   shipped code path removes the surface entirely. Unset in production. */
 static uid_t g_forced_seat_uid = (uid_t)-1;
 static uid_t guard_forced_seat_uid(void) { return g_forced_seat_uid; }
 
@@ -200,7 +202,9 @@ int main(int argc, char **argv) {
     }
 
     install_signal_handlers();
-    apply_seat_uid_override();
+    /* The seat-gate override exists only for the standalone/test mode; the
+       socket-activated daemon never consults it. */
+    if (!socket_activation) apply_seat_uid_override();
 
     tr_guard_serve(listen_fd, g_ev);
 

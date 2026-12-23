@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---- fake evdev surface --------------------------------------------------- */
 
@@ -273,6 +274,46 @@ static void test_grab_new_records_refusals(void) {
     tr_guard_evdev_free(ev);
 }
 
+/* A refused hotplug device must be surfaced on stderr, not only recorded in
+   last_error: while the host holds the connection a partial block is otherwise
+   invisible in the journal. */
+static void test_grab_new_logs_refusal(void) {
+    fake_reset();
+    fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, false, 0);
+
+    tr_guard_evdev_t *ev = tr_guard_evdev_new(&k_fake_ops);
+    assert(ev != NULL);
+    assert(tr_guard_evdev_grab_all(ev) == 1);
+
+    fake_node(1, "/dev/input/event1", "hotplug-kbd", 0x03, true, false, false, -1);
+    g_hotplug_path[0] = "/dev/input/event1"; /* refused */
+    g_hotplug_n = 1;
+
+    /* Redirect stderr to a temp file and capture what the guard logs. */
+    FILE *cap = tmpfile();
+    assert(cap != NULL);
+    const int saved = dup(fileno(stderr));
+    assert(saved >= 0);
+    assert(dup2(fileno(cap), fileno(stderr)) >= 0);
+
+    tr_guard_evdev_grab_new(ev);
+
+    fflush(stderr);
+    assert(dup2(saved, fileno(stderr)) >= 0);
+    close(saved);
+
+    rewind(cap);
+    char buf[256];
+    size_t rn = fread(buf, 1, sizeof(buf) - 1, cap);
+    buf[rn] = '\0';
+    fclose(cap);
+
+    assert(strstr(buf, "tailremote-guard: refused hotplug device /dev/input/event1") != NULL);
+
+    tr_guard_evdev_ungrab(ev);
+    tr_guard_evdev_free(ev);
+}
+
 static void test_grab_new_drains_while_released(void) {
     /* Regression: the guard's serve loop polls the hotplug fd unconditionally,
        so grab_new must drain it even while no grab is held — otherwise the
@@ -343,6 +384,7 @@ int main(void) {
     test_grab_partial();
     test_refusal_label_is_never_empty();
     test_grab_new_records_refusals();
+    test_grab_new_logs_refusal();
     test_grab_new_drains_while_released();
     test_ungrab();
 

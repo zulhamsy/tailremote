@@ -46,6 +46,12 @@ static void test_parse_monitors(void) {
     assert(m[1].headless);
     assert(m[1].scale_num == 1 && m[1].scale_den == 1); /* 1.0 -> 1/1 */
 
+    /* The privacy output is headless too (TAILREMOTE prefix). */
+    const char *priv = "[{\"name\":\"TAILREMOTE-PRIV\",\"width\":1920,\"height\":1080,\"scale\":1.0}]";
+    assert(tr_hypr_parse_monitors(priv, strlen(priv), m, 8) == 1);
+    assert(strcmp(m[0].name, "TAILREMOTE-PRIV") == 0);
+    assert(m[0].headless);
+
     assert(tr_hypr_parse_monitors(mon, strlen(mon), m, 1) == 1);
     assert(tr_hypr_parse_monitors("[]", 2, m, 8) == 0);
     assert(tr_hypr_parse_monitors("not json", 8, m, 8) == -1);

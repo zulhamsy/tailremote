@@ -197,6 +197,18 @@ static bool ev_try_grab_path(tr_guard_evdev_t *ev, const char *path) {
     return false;
 }
 
+/* Grab one newly hotplugged path and, when it is refused (open failure or
+   EVIOCGRAB refusal), say so on stderr. A device attached mid-session that
+   cannot be grabbed must not be silent: a partial block is surfaced in the
+   journal. last_error still records the refusal for the wire DEGRADED list. */
+static void ev_grab_new_path(tr_guard_evdev_t *ev, const char *path) {
+    const size_t before = strlen(ev->last_error);
+    ev_try_grab_path(ev, path);
+    if (strlen(ev->last_error) > before) {
+        fprintf(stderr, "tailremote-guard: refused hotplug device %s\n", path);
+    }
+}
+
 tr_guard_evdev_t *tr_guard_evdev_new(const tr_guard_evdev_ops_t *ops) {
     tr_guard_evdev_t *ev = calloc(1, sizeof(*ev));
     if (ev == NULL) return NULL;
@@ -272,7 +284,7 @@ void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev) {
         const int n = ev->ops->list_hotplug(paths, TR_GUARD_MAX_DEVICES);
         if (ev->grabbed) {
             for (int i = 0; i < n; i++) {
-                ev_try_grab_path(ev, paths[i]);
+                ev_grab_new_path(ev, paths[i]);
             }
         }
         return;
@@ -286,8 +298,8 @@ void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev) {
         const char *devnode = udev_device_get_devnode(device);
         if (ev->grabbed && action != NULL && devnode != NULL && strcmp(action, "add") == 0) {
             /* Same handling as grab_all, so a refused hotplugged device is named
-               in last_error rather than going unblocked unnoticed. */
-            ev_try_grab_path(ev, devnode);
+               in last_error and logged rather than going unblocked unnoticed. */
+            ev_grab_new_path(ev, devnode);
         }
         udev_device_unref(device);
     }

@@ -66,7 +66,18 @@ int tr_guard_command(const char *line, tr_guard_evdev_t *ev, char *reply, size_t
     }
 
     if (strcmp(cmd, "STATUS") == 0) {
-        snprintf(reply, cap, tr_guard_evdev_grabbed(ev) ? "GRABBED\n" : "RELEASED\n");
+        if (!tr_guard_evdev_grabbed(ev)) {
+            snprintf(reply, cap, "RELEASED\n");
+        } else {
+            /* A held grab with outstanding refusals is a partial (degraded)
+               block: report it rather than claiming a clean GRABBED. */
+            const char *refused = tr_guard_evdev_last_error(ev);
+            if (refused[0] != '\0') {
+                snprintf(reply, cap, "DEGRADED %s\n", refused);
+            } else {
+                snprintf(reply, cap, "GRABBED\n");
+            }
+        }
         return 0;
     }
 

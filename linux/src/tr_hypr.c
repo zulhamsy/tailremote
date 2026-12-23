@@ -61,7 +61,10 @@ static bool monitor_name_is_headless(const char *name) {
     if (!name || !name[0]) {
         return false;
     }
-    return strcmp(name, "TAILREMOTE") == 0 ||
+    /* Accept the TAILREMOTE prefix so both the capture headless ("TAILREMOTE")
+       and the privacy output ("TAILREMOTE-PRIV") count, matching
+       is_headless_display_id in capture/tr_capture_internal.h. */
+    return strncmp(name, "TAILREMOTE", 10) == 0 ||
            strncmp(name, "HEADLESS", 8) == 0;
 }
 

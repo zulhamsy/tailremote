@@ -114,6 +114,67 @@ static void test_null_ctx_values_empty(void) {
     assert(strcmp(out, "ab12:00") == 0);
 }
 
+static void test_split_lines_basic(void) {
+    char lines[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP];
+    int n = tr_privacy_text_split_lines("a\nb\nc", lines);
+    assert(n == 3);
+    assert(strcmp(lines[0], "a") == 0);
+    assert(strcmp(lines[1], "b") == 0);
+    assert(strcmp(lines[2], "c") == 0);
+
+    /* A single line has no separators. */
+    n = tr_privacy_text_split_lines("solo", lines);
+    assert(n == 1);
+    assert(strcmp(lines[0], "solo") == 0);
+
+    /* NULL is empty. */
+    assert(tr_privacy_text_split_lines(NULL, lines) == 0);
+}
+
+static void test_split_lines_empty_preserved(void) {
+    char lines[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP];
+    /* Interior empty line is kept. */
+    int n = tr_privacy_text_split_lines("a\n\nb", lines);
+    assert(n == 3);
+    assert(strcmp(lines[0], "a") == 0);
+    assert(strcmp(lines[1], "") == 0);
+    assert(strcmp(lines[2], "b") == 0);
+
+    /* Leading and trailing empty lines are kept too. */
+    n = tr_privacy_text_split_lines("\nx\n", lines);
+    assert(n == 3);
+    assert(strcmp(lines[0], "") == 0);
+    assert(strcmp(lines[1], "x") == 0);
+    assert(strcmp(lines[2], "") == 0);
+}
+
+static void test_split_lines_capped_at_eight(void) {
+    char lines[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP];
+    /* Ten lines: only the first eight survive. */
+    int n = tr_privacy_text_split_lines("0\n1\n2\n3\n4\n5\n6\n7\n8\n9", lines);
+    assert(n == TR_PRIVACY_TEXT_MAX_LINES);
+    assert(n == 8);
+    assert(strcmp(lines[0], "0") == 0);
+    assert(strcmp(lines[7], "7") == 0);
+
+    /* Exactly eight lines is not truncated. */
+    n = tr_privacy_text_split_lines("0\n1\n2\n3\n4\n5\n6\n7", lines);
+    assert(n == 8);
+    assert(strcmp(lines[7], "7") == 0);
+}
+
+static void test_split_lines_bounded_copy(void) {
+    char lines[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP];
+    /* A line longer than the cap is truncated and NUL-terminated. */
+    char big[TR_PRIVACY_TEXT_LINE_CAP + 40];
+    memset(big, 'x', sizeof big);
+    big[sizeof big - 1] = '\0';
+    int n = tr_privacy_text_split_lines(big, lines);
+    assert(n == 1);
+    assert(strlen(lines[0]) == TR_PRIVACY_TEXT_LINE_CAP - 1);
+    assert(lines[0][TR_PRIVACY_TEXT_LINE_CAP - 1] == '\0');
+}
+
 int main(void) {
     test_full_substitution();
     test_unknown_token_empty();
@@ -122,6 +183,10 @@ int main(void) {
     test_truncation_bounded_nul_terminated();
     test_null_and_empty();
     test_null_ctx_values_empty();
+    test_split_lines_basic();
+    test_split_lines_empty_preserved();
+    test_split_lines_capped_at_eight();
+    test_split_lines_bounded_copy();
     puts("ok");
     return 0;
 }

@@ -1,5 +1,8 @@
 /* Opaque privacy cover on a physical output: a fullscreen, pass-through
- * zwlr-layer-shell surface on the OVERLAY layer painted a solid dark fill. See
+ * zwlr-layer-shell surface on the OVERLAY layer. The buffer is always filled a
+ * solid dark colour first; when a message has been set and the panel's Cairo
+ * renderer is available its resolved lines are drawn centred on top. Any
+ * failure leaves the solid fill — the cover is never transparent. See
  * tr_privacy_surface.h for the contract. OVERLAY (not TOP) so a bar/shell
  * restart that remaps its own TOP-layer surfaces cannot re-expose a strip.
  *
@@ -23,16 +26,26 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "host/tr_privacy_text.h"
+#include "tr_panel_internal.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #define TR_PRIVACY_SURFACE_NS "tailremote-privacy"
 #define TR_PRIVACY_SURFACE_MAX_OUTPUTS 16
+#define PS_MSG_TMPL_CAP 1024
+
+#define PS_FONT_FAMILY "sans-serif"
 
 /* Solid, fully opaque near-black. ARGB8888, little-endian bytes B G R A. */
 static const uint32_t TR_PRIVACY_FILL = 0xFF101014u;
+
+/* Message colours (first line, remaining lines). */
+static const tr_rgba_t PS_FG = { 0.94, 0.94, 0.96, 1.0 };
+static const tr_rgba_t PS_FG_SECONDARY = { 0.62, 0.63, 0.70, 1.0 };
 
 typedef struct {
     struct wl_output *output;
@@ -55,6 +68,17 @@ typedef struct {
     int output_count;
     bool configured;
     bool active;
+
+    /* Message state + renderer. Persists across teardown so re-activating a
+       cover keeps the message. */
+    bool gfx_ok;
+    tr_gfx_t gfx;
+    bool msg_set;
+    char msg_tmpl[PS_MSG_TMPL_CAP];
+    tr_privacy_text_ctx_t msg_ctx;
+    int paint_w;
+    int paint_h;
+    int paint_scale;
 } tr_ps_t;
 
 static tr_ps_t g_ps;
@@ -135,6 +159,102 @@ static bool ps_create_buffer(int w, int h) {
     return true;
 }
 
+/* ---- text painting -------------------------------------------------------- */
+
+/* Bounded, NUL-safe copy of a possibly-unterminated source field: copies up to
+   cap-1 bytes (stopping early at a NUL) and always terminates. */
+static void copy_field(char *dst, size_t cap, const char *src) {
+    if (cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i]; ++i) dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+/* Fill the current buffer opaque, then draw the resolved message centred when a
+   message is set and Cairo is loaded. On ANY failure this returns having left
+   (or restored) the solid dark fill — the cover stays fully opaque. Logical
+   sizes are used for layout; `scale` maps them onto the physical buffer. */
+static void ps_paint(int w_logical, int h_logical, int scale) {
+    if (w_logical <= 0 || h_logical <= 0 || !g_ps.shm_data) return;
+    if (scale < 1) scale = 1;
+    int phys_w = w_logical * scale;
+    int phys_h = h_logical * scale;
+
+    size_t count = (size_t)phys_w * (size_t)phys_h;
+    if (g_ps.shm_size < count * sizeof(uint32_t)) return; /* too small: keep fill */
+    uint32_t *px = (uint32_t *)g_ps.shm_data;
+    for (size_t i = 0; i < count; ++i) px[i] = TR_PRIVACY_FILL;
+
+    if (!g_ps.msg_set || !g_ps.gfx_ok) return; /* solid cover only */
+
+    char now[16];
+    time_t t = time(NULL);
+    struct tm tmv;
+    if (localtime_r(&t, &tmv)) {
+        strftime(now, sizeof now, "%H:%M", &tmv);
+    } else {
+        now[0] = '\0';
+    }
+
+    char text[1024];
+    if (!tr_privacy_text_resolve(g_ps.msg_tmpl, &g_ps.msg_ctx, now, text,
+                                 sizeof text) ||
+        !text[0]) {
+        return;
+    }
+
+    char lines[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP];
+    int n = tr_privacy_text_split_lines(text, lines);
+    if (n <= 0) return;
+
+    cairo_surface_t *surf = g_ps.gfx.image_surface_create_for_data(
+        (unsigned char *)px, TR_CAIRO_FORMAT_ARGB32, phys_w, phys_h, phys_w * 4);
+    if (!surf) return;
+    cairo_t *cr = g_ps.gfx.create(surf);
+    if (!cr) {
+        g_ps.gfx.surface_destroy(surf);
+        return;
+    }
+    g_ps.gfx.scale(cr, (double)scale, (double)scale);
+
+    tr_text_style_t style_first = { PS_FONT_FAMILY, 30.0, TR_PANGO_WEIGHT_BOLD,
+                                    TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_NONE };
+    tr_text_style_t style_rest = { PS_FONT_FAMILY, 17.0, TR_PANGO_WEIGHT_NORMAL,
+                                   TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_NONE };
+
+    const double margin = 40.0;
+    const double gap = 10.0;
+    double max_w = (double)w_logical - 2.0 * margin;
+    if (max_w < 1.0) max_w = 1.0;
+
+    double heights[TR_PRIVACY_TEXT_MAX_LINES];
+    double total = gap * (double)(n - 1);
+    for (int i = 0; i < n; ++i) {
+        const tr_text_style_t *st = (i == 0) ? &style_first : &style_rest;
+        double hh = st->size_px * 1.4;
+        tr_panel_measure_text(&g_ps.gfx, cr, lines[i], st, max_w, NULL, &hh);
+        if (hh < 1.0) hh = st->size_px * 1.4;
+        heights[i] = hh;
+        total += hh;
+    }
+
+    double y = ((double)h_logical - total) * 0.5;
+    if (y < margin) y = margin;
+    for (int i = 0; i < n; ++i) {
+        const tr_text_style_t *st = (i == 0) ? &style_first : &style_rest;
+        tr_rgba_t col = (i == 0) ? PS_FG : PS_FG_SECONDARY;
+        tr_panel_draw_text_box(&g_ps.gfx, cr, lines[i], margin, y, max_w,
+                               heights[i], st, col);
+        y += heights[i] + gap;
+    }
+
+    g_ps.gfx.surface_flush(surf);
+    g_ps.gfx.destroy(cr);
+    g_ps.gfx.surface_destroy(surf);
+}
+
 /* ---- surface listeners ---------------------------------------------------- */
 
 static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t serial,
@@ -144,6 +264,11 @@ static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t 
     if (!g_ps.surface) return;
     if (w == 0 || h == 0) return; /* compositor has not fixed a size yet */
     if (!ps_create_buffer((int)w, (int)h)) return;
+
+    g_ps.paint_w = (int)w;
+    g_ps.paint_h = (int)h;
+    g_ps.paint_scale = 1;
+    ps_paint(g_ps.paint_w, g_ps.paint_h, g_ps.paint_scale);
 
     if (g_ps.compositor) {
         struct wl_region *opaque = wl_compositor_create_region(g_ps.compositor);
@@ -284,6 +409,13 @@ static void ps_teardown(void) {
         wl_display_disconnect(g_ps.display);
         g_ps.display = NULL;
     }
+    if (g_ps.gfx_ok) {
+        tr_panel_gfx_unload(&g_ps.gfx);
+        g_ps.gfx_ok = false;
+    }
+    g_ps.paint_w = 0;
+    g_ps.paint_h = 0;
+    g_ps.paint_scale = 1;
     g_ps.configured = false;
     g_ps.active = false;
 }
@@ -300,6 +432,9 @@ int tr_privacy_surface_draw(const char *monitor) {
     }
 
     int rc = -1;
+
+    /* Optional renderer: loaded once; failure is fine (solid cover remains). */
+    if (!g_ps.gfx_ok && tr_panel_gfx_load(&g_ps.gfx)) g_ps.gfx_ok = true;
 
     g_ps.display = wl_display_connect(NULL);
     if (!g_ps.display) goto done;
@@ -365,5 +500,34 @@ done:
 void tr_privacy_surface_clear(void) {
     pthread_mutex_lock(&g_ps_mu);
     ps_teardown();
+    pthread_mutex_unlock(&g_ps_mu);
+}
+
+void tr_privacy_surface_set_message(const char *tmpl, const tr_privacy_text_ctx_t *ctx) {
+    pthread_mutex_lock(&g_ps_mu);
+
+    copy_field(g_ps.msg_tmpl, sizeof g_ps.msg_tmpl, tmpl);
+    if (ctx) {
+        copy_field(g_ps.msg_ctx.hostname, sizeof g_ps.msg_ctx.hostname, ctx->hostname);
+        copy_field(g_ps.msg_ctx.client, sizeof g_ps.msg_ctx.client, ctx->client);
+        copy_field(g_ps.msg_ctx.origin, sizeof g_ps.msg_ctx.origin, ctx->origin);
+        copy_field(g_ps.msg_ctx.since, sizeof g_ps.msg_ctx.since, ctx->since);
+        g_ps.msg_ctx.count = ctx->count;
+    } else {
+        memset(&g_ps.msg_ctx, 0, sizeof g_ps.msg_ctx);
+    }
+    g_ps.msg_set = (g_ps.msg_tmpl[0] != '\0');
+
+    /* Re-render a cover that is already up so a session-set change (or a
+       template edit) shows immediately. An empty/malformed message just falls
+       back to the opaque fill in ps_paint. */
+    if (g_ps.configured && g_ps.buffer && g_ps.surface) {
+        ps_paint(g_ps.paint_w, g_ps.paint_h, g_ps.paint_scale);
+        wl_surface_damage(g_ps.surface, 0, 0, g_ps.paint_w, g_ps.paint_h);
+        wl_surface_attach(g_ps.surface, g_ps.buffer, 0, 0);
+        wl_surface_commit(g_ps.surface);
+        if (g_ps.display) wl_display_flush(g_ps.display);
+    }
+
     pthread_mutex_unlock(&g_ps_mu);
 }

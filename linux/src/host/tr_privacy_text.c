@@ -76,3 +76,27 @@ bool tr_privacy_text_resolve(const char *tmpl, const tr_privacy_text_ctx_t *ctx,
 
     return used > 0;
 }
+
+int tr_privacy_text_split_lines(
+    const char *text,
+    char out[TR_PRIVACY_TEXT_MAX_LINES][TR_PRIVACY_TEXT_LINE_CAP]) {
+    if (!text) return 0;
+
+    int n = 0;
+    size_t li = 0; /* bytes used in the current output line (excl. terminator) */
+    out[0][0] = '\0';
+
+    for (size_t i = 0;; ++i) {
+        char c = text[i];
+        if (c == '\n' || c == '\0') {
+            out[n][li] = '\0';
+            n++;
+            if (c == '\0' || n >= TR_PRIVACY_TEXT_MAX_LINES) break;
+            li = 0;
+            out[n][0] = '\0';
+            continue;
+        }
+        if (li + 1 < TR_PRIVACY_TEXT_LINE_CAP) out[n][li++] = c;
+    }
+    return n;
+}

@@ -1630,10 +1630,36 @@ static void feed_clean_bps_window(tailrtc_bwe_t *bwe, uint16_t *seq, int64_t *se
     double bytes_d = demand_bps * (double)window_us / 8.0e6;
     uint32_t npkts = (uint32_t)(bytes_d / 1250.0 + 0.5);
     if (npkts == 0u) npkts = 1u;
-    if (npkts > 128u) npkts = 128u;
+    CHECK(npkts <= 128u);
     int64_t recv_us[128];
     uint8_t lost[128];
     memset(lost, 0, sizeof(lost));
+    uint16_t base = *seq;
+    int64_t recv0 = *send_us + 20000LL;
+    uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
+    for (uint32_t k = 0; k < npkts; k++) {
+        int64_t pkt_send = *send_us + (int64_t)k * window_us / (int64_t)npkts;
+        tailrtc_bwe_on_packet_sent(bwe, (*seq)++, pkt_send, 1250u, 0);
+        recv_us[k] = pkt_send + 20000LL;
+    }
+    uint8_t pkt[512];
+    size_t plen = build_twcc_lossy(pkt, base, (uint16_t)npkts, ref_64ms, (*fb_cnt)++, lost, recv_us);
+    uint32_t out_bps = 0;
+    CHECK(tailrtc_bwe_on_twcc_feedback(bwe, pkt, plen, *send_us + window_us, &out_bps) >= 0);
+    *send_us += window_us;
+}
+
+/* One lossy feedback window at `demand_bps` for `window_us`, with `lost[i] != 0`
+ * marking packet i not received. */
+static void feed_lossy_bps_window(tailrtc_bwe_t *bwe, uint16_t *seq, int64_t *send_us,
+                                  uint8_t *fb_cnt, double demand_bps, int64_t window_us,
+                                  const uint8_t *lost)
+{
+    double bytes_d = demand_bps * (double)window_us / 8.0e6;
+    uint32_t npkts = (uint32_t)(bytes_d / 1250.0 + 0.5);
+    if (npkts == 0u) npkts = 1u;
+    CHECK(npkts <= 128u);
+    int64_t recv_us[128];
     uint16_t base = *seq;
     int64_t recv0 = *send_us + 20000LL;
     uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
@@ -1715,6 +1741,41 @@ static void test_idle_goodput_cap_prevents_unacked_ramp(void)
     }
 }
 
+/* The loss-controller recovery is bounded by the 3 s goodput ceiling: after a loss cut,
+ * clean low-goodput windows must not ramp loss_target_bps back to max_bps. */
+static void test_loss_recovery_capped_by_goodput(void)
+{
+    tailrtc_bwe_t bwe;
+    tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+    uint16_t seq = 1u;
+    int64_t send_us = 1000000LL;
+    uint8_t fb_cnt = 0;
+    const double rate = 2.0e6;
+
+    /* Phase 1: clean 2 Mbps until target_bps settles at its goodput bound. */
+    for (int w = 0; w < 40; w++) {
+        feed_clean_bps_window(&bwe, &seq, &send_us, &fb_cnt, rate, 100000LL);
+    }
+    CHECK(bwe.loss_target_bps == 25000000u); /* still at max_bps: no loss yet */
+
+    /* Phase 2: deep loss bursts cut loss_target_bps below max_bps. */
+    for (int w = 0; w < 6; w++) {
+        uint8_t lost[128];
+        for (int i = 0; i < 128; i++) lost[i] = (uint8_t)((i % 2) == 0); /* 50% loss */
+        feed_lossy_bps_window(&bwe, &seq, &send_us, &fb_cnt, rate, 250000LL, lost);
+    }
+    uint32_t cut_bps = bwe.loss_target_bps;
+    CHECK(cut_bps < bwe.max_bps);
+    CHECK(cut_bps < 10000000u);
+
+    /* Phase 3: clean 2 Mbps for 6 s (well past the 1.5 s hold). The recovery must stop at
+     * the goodput ceiling, not ramp loss_target_bps back toward max_bps. */
+    for (int w = 0; w < 60; w++) {
+        feed_clean_bps_window(&bwe, &seq, &send_us, &fb_cnt, rate, 100000LL);
+    }
+    CHECK((double)bwe.loss_target_bps <= 3.85 * bwe.goodput_bps + 1500000.0);
+}
+
 int main(void)
 {
     test_twcc_malformed_and_truncated();
@@ -1735,6 +1796,7 @@ int main(void)
     test_loss_responsive_moderate_loss_and_sparse_guard();
     test_loss_based_bottleneck_low_delay();
     test_idle_goodput_cap_prevents_unacked_ramp();
+    test_loss_recovery_capped_by_goodput();
     printf("test_bwe: PASS\n");
     return 0;
 }

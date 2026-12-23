@@ -347,7 +347,12 @@ void tr_host_privacy_refresh_message(tr_host_t *host) {
     if (first) {
         start_epoch_ms = host_monotonic_to_epoch_ms(first->created_ms);
         snprintf(origin, sizeof origin, "%s", first->owner);
-        if (host->ts.running) {
+        /* Match the offer path's self guard (tr_host_offer.c): a self/local
+           caller has no tailnet peer entry, so skip the lookup and fall back to
+           the raw caller IP rather than mismatching the host's own address. */
+        bool is_self = (host->ts.ipv4[0] && strcmp(host->ts.ipv4, first->owner) == 0) ||
+                       (host->ts.ipv6[0] && strcmp(host->ts.ipv6, first->owner) == 0);
+        if (!is_self && host->ts.running) {
             for (size_t j = 0; j < host->ts.peer_count; ++j) {
                 const tr_ts_peer_t *p = &host->ts.peers[j];
                 bool ip_match = (p->ipv4[0] && strcmp(p->ipv4, first->owner) == 0) ||

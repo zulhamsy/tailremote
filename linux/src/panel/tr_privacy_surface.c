@@ -11,7 +11,10 @@
  * events (layer configure/closed, wl_buffer.release), re-renders every cover
  * about once a second so the live {now} clock ticks, and re-attaches a free
  * buffer from each cover's two-buffer pool (a buffer is only rebuilt/re-attached
- * after the compositor has released it). tr_privacy_surface_draw() /
+ * after the compositor has released it). A layer-shell `closed` (e.g. a shell or
+ * compositor reload) marks that cover for re-map; the tick re-creates its layer
+ * surface and paints it again, retiring the slot cleanly if the re-map keeps
+ * failing. tr_privacy_surface_draw() /
  * tr_privacy_surface_draw_all() start the thread once;
  * tr_privacy_surface_clear() / _clear_all() stop and join it before tearing the
  * connection down. The redraw thread and the teardown path never hold each
@@ -47,10 +50,16 @@
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #define TR_PRIVACY_SURFACE_NS "tailremote-privacy"
-#define TR_PRIVACY_SURFACE_MAX_OUTPUTS 16
+/* Monitor entries queried from Hyprland before the headless filter. Kept larger
+ * than TR_PRIVACY_SURFACE_MAX_OUTPUTS so headless entries cannot crowd out a
+ * physical output from the capped cover list. */
+#define TR_PRIVACY_SURFACE_MON_LIST_MAX 64
 #define PS_MSG_TMPL_CAP 1024
 #define PS_NBUF 2
 #define PS_TICK_MS 1000
+/* Consecutive failed re-maps of a compositor-dismissed cover before the slot is
+ * torn down and retired. */
+#define PS_REMAP_MAX_ATTEMPTS 3
 
 #define PS_FONT_FAMILY "sans-serif"
 
@@ -95,6 +104,16 @@ typedef struct {
     int cfg_h;
     int cfg_scale;
     bool configured;
+
+    /* Set by ls_closed when the compositor dismisses the layer surface (e.g. a
+       shell/compositor reload). The render tick re-maps the slot; cleared once a
+       new surface has been committed. `remap_attempts` counts consecutive
+       failures and retires the slot when it reaches PS_REMAP_MAX_ATTEMPTS. */
+    bool remap;
+    int remap_attempts;
+    /* Torn down and skipped for the rest of the session (a re-map could not be
+       re-created). The slot stays in g_covers[] so teardown still sees it. */
+    bool retired;
 } ps_cover_t;
 
 typedef struct {
@@ -388,12 +407,37 @@ static void ps_paint(ps_buf_t *b, int w_logical, int h_logical, int scale) {
 
 /* ---- render tick ---------------------------------------------------------- */
 
+/* Defined with the covers below; used here to re-map a dismissed cover. */
+static bool ps_remap_cover(ps_cover_t *c);
+static void ps_destroy_cover(ps_cover_t *c);
+
 /* Ensure buffers for a cover, paint a free one, and attach/commit it. Returns
  * true when an opaque buffer is attached (so the cover is present); false when
  * no opaque buffer could be ensured. Called on the setup thread (once, before
  * the loop starts) and by the loop about once a second. */
 static bool ps_render_tick(ps_cover_t *c) {
-    if (!c || !c->configured || !c->surface) return false;
+    if (!c || c->retired) return false;
+
+    /* A compositor-dismissed cover is re-mapped here, on the tick rather than in
+       the `closed` handler: while the old surface is gone nothing is mapped (a
+       surface with no buffer is not shown), so no transparent cover is ever
+       exposed, and the new surface paints itself on a later tick once the
+       compositor has sent it a configure. */
+    if (c->remap) {
+        if (!ps_remap_cover(c)) {
+            c->remap_attempts++;
+            if (tr_privacy_remap_give_up(c->remap_attempts, PS_REMAP_MAX_ATTEMPTS)) {
+                ps_destroy_cover(c); /* free a partially built slot */
+                c->retired = true;
+            }
+            return false;
+        }
+        c->remap = false;
+        c->remap_attempts = 0;
+        return false; /* the new surface needs a configure before painting */
+    }
+
+    if (!c->configured || !c->surface) return false;
     int w = c->cfg_w;
     int h = c->cfg_h;
     if (w <= 0 || h <= 0) return false;
@@ -438,11 +482,18 @@ static void ps_loop_wake(void) {
     }
 }
 
+static uint64_t ps_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
 static void *ps_loop(void *arg) {
     (void)arg;
     struct wl_display *dpy = g_ps.display;
     if (!dpy) return NULL;
     int dfd = wl_display_get_fd(dpy);
+    uint64_t last_render = ps_now_ms();
 
     for (;;) {
         pthread_mutex_lock(&g_loop_mu);
@@ -481,7 +532,9 @@ static void *ps_loop(void *arg) {
            must NOT trigger a repaint: a commit released the buffer that was on
            screen, whose release would wake poll again, so repainting on every
            event would self-sustain a full-screen redraw at compositor frame
-           rate. Only the poll timeout and an explicit wake byte repaint. */
+           rate. Repaint only on the poll timeout, an explicit wake byte, or once
+           the tick interval has elapsed (which also covers the case of an fd that
+           stays continuously readable). */
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(dpy) < 0) break;
         } else {
@@ -492,14 +545,20 @@ static void *ps_loop(void *arg) {
         /* Connection gone: do not spin on a permanently readable fd. */
         if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) break;
 
-        bool tick = (pr == 0);
-        if (pr > 0 && (pfds[1].revents & POLLIN)) {
+        bool poll_timeout = (pr == 0);
+        bool wake = (pr > 0 && (pfds[1].revents & POLLIN));
+        if (wake) {
             char buf[64];
             while (read(rd, buf, sizeof buf) > 0) { }
-            tick = true;
         }
 
-        if (tick) {
+        /* A tick is due on the poll timeout, an explicit wake, or once the tick
+           interval has elapsed since the last render. The elapsed-time test
+           keeps the live {now} clock moving when the display fd stays
+           continuously readable, which would otherwise starve the timeout. */
+        uint64_t now = ps_now_ms();
+        if (tr_privacy_tick_due(poll_timeout, wake, now - last_render, PS_TICK_MS)) {
+            last_render = now;
             /* Re-render for the live {now} clock / a pending message change. */
             pthread_mutex_lock(&g_ps_mu);
             if (g_ps.active) ps_render_all();
@@ -603,7 +662,13 @@ static void ls_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32_t 
 static void ls_closed(void *data, struct zwlr_layer_surface_v1 *ls) {
     ps_cover_t *c = (ps_cover_t *)data;
     (void)ls;
-    if (c) c->configured = false; /* compositor dismissed the cover */
+    if (c) {
+        c->configured = false;
+        /* The compositor dismissed the cover (e.g. shell/compositor reload).
+           Nothing is mapped now, so the slot is safe to leave briefly; the
+           render tick re-maps it and re-attaches an opaque buffer. */
+        c->remap = true;
+    }
 }
 
 static const struct zwlr_layer_surface_v1_listener g_ls_listener = {
@@ -720,26 +785,20 @@ static void ps_destroy_cover(ps_cover_t *c) {
     c->configured = false;
 }
 
-/* Map one fullscreen, pass-through OVERLAY cover on the named output. On
- * failure the caller tears the whole connection down; a slot that was started
- * is left for ps_teardown (g_cover_count already counts it). Returns true when
- * the surface was committed (configure arrives later, on the roundtrip or the
- * loop). */
-static bool ps_map_cover(const char *name) {
-    if (!name || !name[0]) return false;
-    if (g_cover_count >= TR_PRIVACY_SURFACE_MAX_OUTPUTS) return false;
-
+/* Create and commit one fullscreen, pass-through OVERLAY cover on `c->name`.
+ * `c->name` must already be set; on success a layer-surface configure arrives
+ * later (on the roundtrip or the loop) and marks the slot configured. On
+ * failure the slot is left safe to ps_destroy_cover(). Shared by the initial
+ * map and the re-map of a compositor-dismissed cover, so the two paths cannot
+ * drift. */
+static bool ps_init_cover_surface(ps_cover_t *c) {
     struct wl_output *out = NULL;
     int out_scale = 1;
-    ps_find_output(name, &out, &out_scale);
+    ps_find_output(c->name, &out, &out_scale);
     if (!out) return false;
 
-    ps_cover_t *c = &g_covers[g_cover_count];
-    memset(c, 0, sizeof *c);
-    g_cover_count++; /* count the slot now so teardown cleans a partial map */
-
     c->target_scale = out_scale;
-    snprintf(c->name, sizeof c->name, "%s", name);
+    c->configured = false;
 
     c->surface = wl_compositor_create_surface(g_ps.compositor);
     if (!c->surface) return false;
@@ -773,6 +832,36 @@ static bool ps_map_cover(const char *name) {
 
     wl_surface_commit(c->surface);
     return true;
+}
+
+/* Map one fullscreen, pass-through OVERLAY cover on the named output. On
+ * failure the caller tears the whole connection down; a slot that was started
+ * is left for ps_teardown (g_cover_count already counts it). Returns true when
+ * the surface was committed (configure arrives later, on the roundtrip or the
+ * loop). */
+static bool ps_map_cover(const char *name) {
+    if (!name || !name[0]) return false;
+    if (g_cover_count >= TR_PRIVACY_SURFACE_MAX_OUTPUTS) return false;
+
+    struct wl_output *out = NULL;
+    ps_find_output(name, &out, NULL);
+    if (!out) return false;
+
+    ps_cover_t *c = &g_covers[g_cover_count];
+    memset(c, 0, sizeof *c);
+    g_cover_count++; /* count the slot now so teardown cleans a partial map */
+    snprintf(c->name, sizeof c->name, "%s", name);
+
+    return ps_init_cover_surface(c);
+}
+
+/* Re-map a cover whose layer surface the compositor dismissed: tear the stale
+ * surface down first (freeing its buffers) and build a fresh one on the same
+ * output. `name` and the slot's position survive. Returns true when the new
+ * surface was committed; on failure the slot is left safe to destroy or retry. */
+static bool ps_remap_cover(ps_cover_t *c) {
+    ps_destroy_cover(c);
+    return ps_init_cover_surface(c);
 }
 
 /* ---- teardown ------------------------------------------------------------- */
@@ -872,6 +961,11 @@ done:
     return rc;
 }
 
+/* Single-output testing seam: map a cover on just `monitor`. Production wiring
+ * always covers every physical output via tr_privacy_surface_draw_all(); this
+ * entry point is retained (and declared in the header) for manual/isolated
+ * checks of one output and is not called from the host. Behaviour, idempotence
+ * and return values match tr_privacy_surface_draw_all(). */
 int tr_privacy_surface_draw(const char *monitor) {
     if (!monitor || !monitor[0]) return -1;
 
@@ -895,8 +989,11 @@ int tr_privacy_surface_draw_all(void) {
         return 0;
     }
 
-    tr_hypr_mon_t mons[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
-    int n = tr_hypr_list_monitors(mons, TR_PRIVACY_SURFACE_MAX_OUTPUTS);
+    /* Query into a buffer larger than the cover cap so headless entries cannot
+       push a physical output past the cap before tr_privacy_select_cover_outputs
+       filters them out. */
+    tr_hypr_mon_t mons[TR_PRIVACY_SURFACE_MON_LIST_MAX];
+    int n = tr_hypr_list_monitors(mons, TR_PRIVACY_SURFACE_MON_LIST_MAX);
     const char *names[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
     int sel = (n > 0)
                   ? tr_privacy_select_cover_outputs(mons, n, names,

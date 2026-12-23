@@ -345,6 +345,54 @@ static void test_select_cover_outputs(void) {
     assert(tr_privacy_select_cover_outputs(mons, 5, out, 0) == 0);
 }
 
+/* A large monitor list with headless entries before the physical ones: with a
+ * query cap larger than the cover cap, physical outputs are still selected in
+ * list order. */
+static void test_select_cover_outputs_many(void) {
+    enum { N = 40 };
+    tr_hypr_mon_t mons[N];
+    memset(mons, 0, sizeof mons);
+    /* Two headless entries at the front, then physical outputs. */
+    for (int i = 0; i < N; ++i) {
+        bool headless = (i < 2);
+        snprintf(mons[i].name, sizeof mons[i].name, "%s-%d",
+                 headless ? "HEADLESS" : "DP", i);
+        mons[i].headless = headless;
+    }
+    const char *out[TR_PRIVACY_SURFACE_MAX_OUTPUTS];
+    int n = tr_privacy_select_cover_outputs(mons, N, out,
+                                            TR_PRIVACY_SURFACE_MAX_OUTPUTS);
+    assert(n == TR_PRIVACY_SURFACE_MAX_OUTPUTS);
+    /* The first selected output is the first physical monitor, not a headless. */
+    assert(strcmp(out[0], "DP-2") == 0);
+    assert(strcmp(out[15], "DP-17") == 0);
+}
+
+/* A tick is due on the poll timeout, on an explicit wake, or once the interval
+ * has elapsed since the last render (the fd-readable starvation fix). */
+static void test_tick_due(void) {
+    const uint64_t interval = 1000;
+    assert(tr_privacy_tick_due(true, false, 0, interval));      /* timeout */
+    assert(tr_privacy_tick_due(false, true, 0, interval));      /* wake */
+    assert(tr_privacy_tick_due(false, false, 1000, interval));  /* elapsed */
+    assert(tr_privacy_tick_due(false, false, 1500, interval));  /* elapsed past */
+    assert(!tr_privacy_tick_due(false, false, 0, interval));    /* nothing due */
+    assert(!tr_privacy_tick_due(false, false, 999, interval));  /* just short */
+    /* A zero interval makes every wakeup due. */
+    assert(tr_privacy_tick_due(false, false, 0, 0));
+}
+
+/* A dismissed cover is retried a bounded number of times, then retired; a
+ * non-positive max means "never give up". */
+static void test_remap_give_up(void) {
+    assert(!tr_privacy_remap_give_up(0, 3));
+    assert(!tr_privacy_remap_give_up(2, 3));
+    assert(tr_privacy_remap_give_up(3, 3));
+    assert(tr_privacy_remap_give_up(4, 3));
+    assert(!tr_privacy_remap_give_up(100, 0));  /* never give up */
+    assert(!tr_privacy_remap_give_up(100, -1)); /* never give up */
+}
+
 int main(void) {
     test_full_substitution();
     test_unknown_token_empty();
@@ -361,6 +409,9 @@ int main(void) {
     test_clamp_scale();
     test_physical_size();
     test_select_cover_outputs();
+    test_select_cover_outputs_many();
+    test_tick_due();
+    test_remap_give_up();
     test_ctx_fill_all_fields();
     test_ctx_fill_since_formatted();
     test_ctx_fill_truncates_bounded_nul();

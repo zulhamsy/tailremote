@@ -23,7 +23,11 @@ extern "C" {
  *
  * Returns 0 on success, non-zero on failure. Failure is non-fatal: the caller
  * logs and carries on. Calling it while a cover already exists is idempotent.
- * A host-only symbol: it needs libwayland + the compiled layer-shell protocol. */
+ * A host-only symbol: it needs libwayland + the compiled layer-shell protocol.
+ *
+ * Single-output testing seam: production covers every physical output through
+ * tr_privacy_surface_draw_all(); this variant exists for manual/isolated checks
+ * of one named output. */
 int tr_privacy_surface_draw(const char *monitor);
 
 /* Map one cover per NON-HEADLESS output (via tr_hypr_list_monitors), so every

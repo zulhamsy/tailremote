@@ -10,7 +10,6 @@ RuntimeDirectory=tailremote
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateNetwork=yes
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_ADMIN
 Restart=on-failure
 RestartSec=2

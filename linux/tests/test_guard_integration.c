@@ -6,10 +6,11 @@
  * and a private socket path, waits for the listener, connects, sends STATUS and
  * expects RELEASED, then asks the daemon to stop with SIGTERM.
  *
- * Only STATUS is exercised. The accept gate requires the caller to be the active
- * seat0 session owner (true for an interactive `ctest` run, false on a seatless
- * CI host), and GRAB additionally needs root to open and EVIOCGRAB the device
- * nodes; so the grab path stays covered by the unit tests.
+ * Only STATUS is exercised. GRAB additionally needs root to open and EVIOCGRAB
+ * the device nodes, so the grab path stays covered by the unit tests. The
+ * accept gate is made host-independent by pinning the expected seat owner to
+ * this process via TAILREMOTE_GUARD_ACTIVE_SEAT_UID (a root-only test/debug
+ * override), so the status exchange works on any host, including seatless CI.
  *
  * argv[1] is the path to the built tailremote-guard (passed by CTest as
  * $<TARGET_FILE:tailremote-guard>). */
@@ -95,7 +96,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (pid == 0) {
+        /* Pin the gate's expected seat owner to this process so the STATUS gate
+           passes regardless of which user owns seat0 (or on a seatless host). */
+        char uid_str[32];
+        snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)getuid());
         setenv("TAILREMOTE_GUARD_SOCKET", sock_path, 1);
+        setenv("TAILREMOTE_GUARD_ACTIVE_SEAT_UID", uid_str, 1);
         execl(guard_bin, "tailremote-guard", "--no-socket-activation", (char *)NULL);
         _exit(127);
     }

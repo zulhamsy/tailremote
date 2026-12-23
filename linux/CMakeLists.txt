@@ -486,6 +486,7 @@ if(BUILD_TESTING)
   add_test(NAME test_guard_integration
     COMMAND test_guard_integration $<TARGET_FILE:tailremote-guard>
   )
+  add_dependencies(test_guard_integration tailremote-guard)
 
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c

@@ -36,10 +36,36 @@
 #define TR_GUARD_SOCKET_MODE 0666
 #define TR_GUARD_DIR_MODE 0755
 
-/* Cleared by a stop-signal handler; read once after the serve loop returns. */
+/* Cleared by a stop-signal handler. The handler exits the process, so this flag
+   documents intent and guards future cleanup that might not exit directly. */
 static volatile sig_atomic_t g_run = 1;
 /* The live backend, so the (otherwise context-free) handler can release grabs. */
 static tr_guard_evdev_t *g_ev = NULL;
+
+/* ---- seat-uid test override ----------------------------------------------- */
+
+/* Root-only test/debug override: when TAILREMOTE_GUARD_ACTIVE_SEAT_UID is set to
+   a non-negative integer, pin the seat-owner uid the accept gate checks against
+   (via the existing tr_guard_server seam). A system service's environment is
+   root-owned, so a local user cannot inject it; it lets the integration test run
+   on a seatless host. Unset in production. */
+static uid_t g_forced_seat_uid = (uid_t)-1;
+static uid_t guard_forced_seat_uid(void) { return g_forced_seat_uid; }
+
+static void apply_seat_uid_override(void) {
+    const char *env = getenv("TAILREMOTE_GUARD_ACTIVE_SEAT_UID");
+    if (env == NULL || env[0] == '\0') return;
+
+    char *end = NULL;
+    errno = 0;
+    const long value = strtol(env, &end, 10);
+    if (errno == 0 && end != env && *end == '\0' && value >= 0) {
+        g_forced_seat_uid = (uid_t)value;
+        tr_guard_server_set_active_seat_uid(guard_forced_seat_uid);
+    } else {
+        fprintf(stderr, "tailremote-guard: ignoring invalid TAILREMOTE_GUARD_ACTIVE_SEAT_UID='%s'\n", env);
+    }
+}
 
 /* ---- listen fd ------------------------------------------------------------ */
 
@@ -174,14 +200,13 @@ int main(int argc, char **argv) {
     }
 
     install_signal_handlers();
+    apply_seat_uid_override();
 
     tr_guard_serve(listen_fd, g_ev);
 
     /* Reached only when the listener stopped on its own (a stop signal exits
        inside the handler). Release defensively so input is never left grabbed. */
-    if (g_run) {
-        fprintf(stderr, "tailremote-guard: listener closed, shutting down\n");
-    }
+    fprintf(stderr, "tailremote-guard: listener closed, shutting down\n");
     tr_guard_evdev_ungrab(g_ev);
     tr_guard_evdev_free(g_ev);
     close(listen_fd);

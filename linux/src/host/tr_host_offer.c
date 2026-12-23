@@ -477,6 +477,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
     pthread_mutex_unlock(&host->mu);
     if (published || displaced_count > 0) tr_host_sync_sleep_inhibit(host);
+    if (published || displaced_count > 0) tr_host_privacy_refresh_message(host);
     for (int i = 0; i < displaced_count; ++i) {
         if (displaced[i]->rtc) {
             tailrtc_send_datachannel(displaced[i]->rtc, "session-replaced", 16);

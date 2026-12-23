@@ -157,6 +157,10 @@ void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
 void tr_host_sync_sleep_inhibit(tr_host_t *host);
 void tr_host_privacy_maybe_activate(tr_host_t *host);
 void tr_host_privacy_maybe_release(tr_host_t *host);
+/* Rebuild the privacy cover message from live host/session state and push it to
+   the surface (set_message copies + wakes the render loop; it is the only thing
+   that touches Wayland). Safe to call from any host thread and while inactive. */
+void tr_host_privacy_refresh_message(tr_host_t *host);
 bool tr_host_privacy_snapshot(tr_host_t *host, char *headless_out, size_t cap);
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);

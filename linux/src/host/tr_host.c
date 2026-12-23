@@ -4,6 +4,7 @@
 #include "tr_settings.h"
 #include "tr_input.h"
 #include "wol/tr_wol.h"
+#include "panel/tr_privacy_surface.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -271,6 +272,11 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
            recorded), the next start must still run recovery rather than leave
            the desktop stranded on the headless output. */
         host_privacy_marker_write(true);
+        /* Set the message BEFORE activation draws, so the first painted frame
+           already carries the session text. Uses the live session set (usually
+           still empty here; the session-add hook refreshes again once the
+           session is published). */
+        tr_host_privacy_refresh_message(host);
         char warn[192] = {0};
         if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
             /* Activation rolled back cleanly, so there is nothing to recover. */
@@ -299,6 +305,69 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
+}
+
+/* Format the session start as an epoch-ms wall time so the pure assembler can
+   render "HH:MM". Session `created_ms` is CLOCK_MONOTONIC (ms since boot), so
+   anchor it to the current wall clock. A start in the future (clock skew, or a
+   just-created session) clamps to "now". */
+static uint64_t host_monotonic_to_epoch_ms(uint64_t mono_ms) {
+    uint64_t now_mono = tr_host_now_ms();
+    uint64_t now_epoch = (uint64_t)time(NULL) * 1000ULL;
+    if (now_mono <= mono_ms) return now_epoch;
+    return now_epoch - (now_mono - mono_ms);
+}
+
+/* Assemble the privacy message context from live host/session state, load the
+   configured template, and hand both to the surface. set_message copies and
+   wakes the render loop, so this never touches Wayland and is safe from any
+   host thread. `{client}` is the tailnet peer name for the caller IP when known,
+   else the raw caller IP; `{since}` is the first (oldest) session's start. */
+void tr_host_privacy_refresh_message(tr_host_t *host) {
+    if (!host) return;
+
+    char hostname[128];
+    char client[128];
+    char origin[64];
+    uint64_t start_epoch_ms = 0;
+    int count = 0;
+
+    pthread_mutex_lock(&host->mu);
+    snprintf(hostname, sizeof hostname, "%s", host->hostname);
+    client[0] = '\0';
+    origin[0] = '\0';
+
+    const tr_session_t *first = NULL;
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        if (host->sessions[i]) {
+            if (!first) first = host->sessions[i];
+            count++;
+        }
+    }
+    if (first) {
+        start_epoch_ms = host_monotonic_to_epoch_ms(first->created_ms);
+        snprintf(origin, sizeof origin, "%s", first->owner);
+        if (host->ts.running) {
+            for (size_t j = 0; j < host->ts.peer_count; ++j) {
+                const tr_ts_peer_t *p = &host->ts.peers[j];
+                bool ip_match = (p->ipv4[0] && strcmp(p->ipv4, first->owner) == 0) ||
+                                (p->ipv6[0] && strcmp(p->ipv6, first->owner) == 0);
+                if (ip_match && p->dns[0]) {
+                    snprintf(client, sizeof client, "%s", p->dns);
+                    break;
+                }
+            }
+        }
+        if (!client[0]) snprintf(client, sizeof client, "%s", first->owner);
+    }
+    pthread_mutex_unlock(&host->mu);
+
+    tr_privacy_text_ctx_t ctx;
+    tr_privacy_ctx_fill(hostname, client, origin, start_epoch_ms, count, &ctx);
+
+    char tmpl[TR_PRIVACY_TEXT_MAX + 1];
+    tr_settings_load_privacy_text(tmpl, sizeof tmpl);
+    tr_privacy_surface_set_message(tmpl, &ctx);
 }
 
 /* Snapshot the privacy state under privacy_mu. Lock order is privacy_mu ->
@@ -376,6 +445,19 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
     }
     for (int i = 0; i < dead_count; ++i) {
         tr_host_teardown_session_resources(dead[i]);
+    }
+    if (dead_count > 0) {
+        tr_host_privacy_refresh_message(host);
+    }
+    /* While privacy is active, refresh on every reap tick too: that both keeps
+       the live message current (template/peer-name changes) and converges the
+       one close path that cannot call the helper directly (direct-token
+       rotation in tr_host_http.c, whose focused tests link without tr_host.c). */
+    else {
+        char headless_ignored[64];
+        if (tr_host_privacy_snapshot(host, headless_ignored, sizeof headless_ignored)) {
+            tr_host_privacy_refresh_message(host);
+        }
     }
     /* Also fires for sessions closed through the explicit close paths (which
        never reach the dead list); the reaper walks this every few seconds. */

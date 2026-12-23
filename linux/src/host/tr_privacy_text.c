@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /* Append a bounded, NUL-terminating copy. Returns the number of bytes now used
    (excluding the terminator), never exceeding cap - 1. Safe with cap == 0. */
@@ -75,6 +76,44 @@ bool tr_privacy_text_resolve(const char *tmpl, const tr_privacy_text_ctx_t *ctx,
     }
 
     return used > 0;
+}
+
+/* Bounded, NUL-terminating copy into a fixed field, mirroring the resolver's
+   append(): truncates rather than overflows, always terminates. */
+static void fill_field(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (src[i] && i + 1 < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+void tr_privacy_ctx_fill(const char *hostname, const char *client,
+                         const char *origin, uint64_t start_ms, int count,
+                         tr_privacy_text_ctx_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+
+    if (count <= 0) return; /* no session: leave the context entirely empty */
+    out->count = count;
+
+    fill_field(out->hostname, sizeof out->hostname, hostname);
+    fill_field(out->client, sizeof out->client, client);
+    fill_field(out->origin, sizeof out->origin, origin);
+
+    if (start_ms != 0) {
+        time_t secs = (time_t)(start_ms / 1000ULL);
+        struct tm tmv;
+        memset(&tmv, 0, sizeof tmv);
+        if (localtime_r(&secs, &tmv)) {
+            snprintf(out->since, sizeof out->since, "%02d:%02d", tmv.tm_hour,
+                     tmv.tm_min);
+        }
+    }
 }
 
 int tr_privacy_text_split_lines(

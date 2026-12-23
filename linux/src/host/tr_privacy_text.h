@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +29,17 @@ typedef struct {
    Returns true if anything was written. */
 bool tr_privacy_text_resolve(const char *tmpl, const tr_privacy_text_ctx_t *ctx,
                              const char *now, char *out, size_t cap);
+
+/* Fill `out` with the privacy-message context for one active session set.
+   `hostname`, `client`, `origin` may be NULL (treated as empty) and are copied,
+   length-bounded, and NUL-terminated into their fixed fields. `start_ms` is the
+   session start as epoch milliseconds; 0 (or an unrepresentable time) leaves
+   `since` empty, otherwise it is formatted as local "HH:MM". `count` is the
+   number of live sessions: when it is <= 0 the context is left entirely empty
+   (no session), otherwise all fields are filled. Safe with `out == NULL`. */
+void tr_privacy_ctx_fill(const char *hostname, const char *client,
+                         const char *origin, uint64_t start_ms, int count,
+                         tr_privacy_text_ctx_t *out);
 
 /* A line of the resolved message, and the render cap. */
 enum {

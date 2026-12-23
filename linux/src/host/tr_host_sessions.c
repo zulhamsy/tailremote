@@ -67,6 +67,7 @@ void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
     pthread_mutex_unlock(&host->mu);
     if (close_count > 0) {
         tr_host_sync_sleep_inhibit(host);
+        tr_host_privacy_refresh_message(host);
     }
     for (int i = 0; i < close_count; ++i) {
         tr_host_teardown_session_resources(to_close[i]);
@@ -125,6 +126,7 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         pthread_mutex_unlock(&host->mu);
         tr_host_sync_sleep_inhibit(host);
         tr_host_teardown_session_resources(s);
+        tr_host_privacy_refresh_message(host);
         tr_host_privacy_maybe_release(host);
         if (need_wake) tr_host_wake_reaper(host);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);

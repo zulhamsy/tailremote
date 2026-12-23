@@ -4,8 +4,10 @@
 #include "tr_hypr.h"
 
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static tr_privacy_text_ctx_t sample_ctx(void) {
     tr_privacy_text_ctx_t c;
@@ -218,6 +220,88 @@ static void test_physical_size(void) {
     assert(w == 0 && h == 100 && stride == 0);
 }
 
+static void test_ctx_fill_all_fields(void) {
+    tr_privacy_text_ctx_t c;
+    /* created_ms 0 -> no wall time, so `since` stays empty. */
+    tr_privacy_ctx_fill("workstation", "alice-phone", "100.64.0.5", 0, 2, &c);
+    assert(strcmp(c.hostname, "workstation") == 0);
+    assert(strcmp(c.client, "alice-phone") == 0);
+    assert(strcmp(c.origin, "100.64.0.5") == 0);
+    assert(c.since[0] == '\0');
+    assert(c.count == 2);
+}
+
+static void test_ctx_fill_since_formatted(void) {
+    /* A fixed epoch ms; the expected HH:MM is derived in-process so the test is
+       independent of the machine's timezone. */
+    uint64_t start_ms = 1600000000000ULL; /* 2020-09-13T12:26:40Z */
+    time_t secs = (time_t)(start_ms / 1000ULL);
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+    localtime_r(&secs, &tmv);
+    char want[32];
+    snprintf(want, sizeof want, "%02d:%02d", tmv.tm_hour, tmv.tm_min);
+
+    tr_privacy_text_ctx_t c;
+    tr_privacy_ctx_fill("h", "c", "o", start_ms, 1, &c);
+    assert(strcmp(c.since, want) == 0);
+    assert(c.count == 1);
+}
+
+static void test_ctx_fill_truncates_bounded_nul(void) {
+    char big_host[200], big_client[200], big_origin[200];
+    memset(big_host, 'h', sizeof big_host);
+    big_host[sizeof big_host - 1] = '\0';
+    memset(big_client, 'c', sizeof big_client);
+    big_client[sizeof big_client - 1] = '\0';
+    memset(big_origin, 'o', sizeof big_origin);
+    big_origin[sizeof big_origin - 1] = '\0';
+
+    tr_privacy_text_ctx_t c;
+    memset(&c, 'Z', sizeof c);
+    tr_privacy_ctx_fill(big_host, big_client, big_origin, 0, 3, &c);
+
+    assert(strlen(c.hostname) == sizeof c.hostname - 1);
+    assert(c.hostname[sizeof c.hostname - 1] == '\0');
+    assert(strlen(c.client) == sizeof c.client - 1);
+    assert(c.client[sizeof c.client - 1] == '\0');
+    assert(strlen(c.origin) == sizeof c.origin - 1);
+    assert(c.origin[sizeof c.origin - 1] == '\0');
+    assert(c.count == 3);
+}
+
+static void test_ctx_fill_empty_without_session(void) {
+    tr_privacy_text_ctx_t c;
+    /* Poison first: fill must overwrite everything. */
+    memset(&c, 'Z', sizeof c);
+    tr_privacy_ctx_fill("host", "client", "1.2.3.4", 1600000000000ULL, 0, &c);
+    assert(c.count == 0);
+    assert(c.hostname[0] == '\0');
+    assert(c.client[0] == '\0');
+    assert(c.origin[0] == '\0');
+    assert(c.since[0] == '\0');
+
+    /* A negative count is treated as no session too, not passed through. */
+    tr_privacy_ctx_fill("host", "client", "1.2.3.4", 0, -4, &c);
+    assert(c.count == 0);
+    assert(c.hostname[0] == '\0');
+}
+
+static void test_ctx_fill_degenerate_inputs(void) {
+    tr_privacy_text_ctx_t c;
+    /* NULL out is a no-op. */
+    tr_privacy_ctx_fill("h", "c", "o", 0, 1, NULL);
+
+    /* NULL string fields are treated as empty, still bounded and terminated. */
+    memset(&c, 'Z', sizeof c);
+    tr_privacy_ctx_fill(NULL, NULL, NULL, 0, 1, &c);
+    assert(c.count == 1);
+    assert(c.hostname[0] == '\0');
+    assert(c.client[0] == '\0');
+    assert(c.origin[0] == '\0');
+    assert(c.since[0] == '\0');
+}
+
 static void test_select_cover_outputs(void) {
     /* A monitor list mixing physical and headless (the streaming) outputs. */
     tr_hypr_mon_t mons[5];
@@ -277,6 +361,11 @@ int main(void) {
     test_clamp_scale();
     test_physical_size();
     test_select_cover_outputs();
+    test_ctx_fill_all_fields();
+    test_ctx_fill_since_formatted();
+    test_ctx_fill_truncates_bounded_nul();
+    test_ctx_fill_empty_without_session();
+    test_ctx_fill_degenerate_inputs();
     puts("ok");
     return 0;
 }

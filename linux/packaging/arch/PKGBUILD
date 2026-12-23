@@ -40,8 +40,15 @@ package() {
     install -Dm755 "${srcdir}/build/tailremote" "${pkgdir}/usr/bin/tailremote"
     strip --strip-all -R .comment -R .note.gnu.gold-version -R .note.ABI-tag \
         "${pkgdir}/usr/bin/tailremote"
+    install -Dm755 "${srcdir}/build/tailremote-guard" "${pkgdir}/usr/bin/tailremote-guard"
+    strip --strip-all -R .comment -R .note.gnu.gold-version -R .note.ABI-tag \
+        "${pkgdir}/usr/bin/tailremote-guard"
     install -Dm644 "${root}/linux/packaging/tailremote-host.service" \
         "${pkgdir}/usr/lib/systemd/user/tailremote-host.service"
+    install -Dm644 "${root}/linux/packaging/tailremote-guard.service" \
+        "${pkgdir}/usr/lib/systemd/system/tailremote-guard.service"
+    install -Dm644 "${root}/linux/packaging/tailremote-guard.socket" \
+        "${pkgdir}/usr/lib/systemd/system/tailremote-guard.socket"
     install -Dm755 "${root}/linux/packaging/waybar-tailremote.sh" \
         "${pkgdir}/usr/share/tailremote/waybar-tailremote.sh"
     install -Dm644 "${root}/linux/packaging/tailremote.desktop" \

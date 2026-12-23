@@ -4,10 +4,12 @@
    and can link into test_privacy. See tr_privacy.h. */
 #include "tr_privacy.h"
 
+#include "host/tr_input_guard.h"
 #include "panel/tr_privacy_surface.h"
 #include "tr_capture.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -69,6 +71,34 @@ static int ops_change_workspace_id(int ws, int new_id) {
     return -1;
 }
 
+/* Physical-input guard client, one per process. The struct has no constructor
+   and tr_input_guard_grab defensively closes g->fd when it is >= 0, so it must
+   start at -1: an uninitialised (0) fd would make the first grab close stdin. */
+static tr_input_guard_t g_guard = { .fd = -1 };
+
+/* Resolve the guard socket path, honouring the TAILREMOTE_GUARD_SOCKET
+   override so tests and non-standard deployments can point elsewhere. */
+static const char *ops_guard_socket_path(void) {
+    const char *env = getenv("TAILREMOTE_GUARD_SOCKET");
+    if (env && env[0]) return env;
+    return "/run/tailremote/guard.sock";
+}
+
+/* Grab the machine's physical keyboard/pointer so a person at the console
+   cannot type or click into the hidden desktop. Returns 0 (grabbed), 1 (only
+   partially grabbed / degraded) or -1 (guard unavailable). Warn-and-continue:
+   the controller turns a non-zero return into a warning and never fails
+   activation, so the caller surfaces the degradation instead of refusing. */
+static int ops_block_input(void) {
+    return tr_input_guard_grab(&g_guard, ops_guard_socket_path());
+}
+
+/* Release the physical-input grab. Idempotent and safe when nothing is held
+   (the client tolerates a release on a never-grabbed connection). */
+static void ops_unblock_input(void) {
+    tr_input_guard_release(&g_guard);
+}
+
 const tr_privacy_ops_t tr_privacy_hypr_ops = {
     tr_hypr_list_monitors,
     tr_hypr_list_workspaces,
@@ -80,8 +110,8 @@ const tr_privacy_ops_t tr_privacy_hypr_ops = {
     ops_active_workspace_id,
     ops_focus_workspace,
     ops_change_workspace_id,
-    /* Physical-input guard ops are wired here in Task 7; left NULL until then.
-       Explicit NULLs (not zero-init) keep -Wmissing-field-initializers quiet. */
-    NULL, /* block_input */
-    NULL, /* unblock_input */
+    /* Physical-input guard: the real client holds a persistent connection to
+       the root tailremote-guard service while privacy is active. */
+    ops_block_input,
+    ops_unblock_input,
 };

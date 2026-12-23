@@ -72,6 +72,50 @@ systemctl --user restart tailremote-host.service
 Set `"privacyHidePhysical": false` (or remove the key) and restart to turn it back
 off; the key being absent means `false`.
 
+### Blocking physical input (`tailremote-guard`)
+
+Covering the screen behind a headless output still leaves the physical keyboard
+and pointer live: anyone standing at the machine can type into or click the
+hidden desktop. The privileged **`tailremote-guard`** helper closes that gap.
+While privacy is active the unprivileged host opens a persistent connection to
+the guard over `/run/tailremote/guard.sock`; the guard (running as **root**)
+`EVIOCGRAB`s the machine's physical keyboards and pointing devices, so local
+input does nothing while the remote session keeps working (its input is injected
+through virtual devices, which are never grabbed).
+
+Installing the Arch package lays down `/usr/bin/tailremote-guard` plus the two
+**system** units and prints the enable hint. Enable the **socket** (not the
+service):
+
+```sh
+sudo systemctl enable --now tailremote-guard.socket
+```
+
+The socket activates the service on first connect. The grab is released when the
+host disconnects, exits, or crashes — the guard releases on peer EOF — so a
+crashed host can never leave the keyboard and pointer dead. If the guard is
+missing or only partially grabs, privacy still activates (warn-and-continue), but
+the host warns the client (`lastSessionError` in `tailremote status`) and logs the
+degradation to the journal, so the block is never silently incomplete. Point the
+host at a non-default socket with `TAILREMOTE_GUARD_SOCKET`.
+
+#### Limitations (documented, not defeated)
+
+- **Local input remappers (keyd / kmonad / input-remapper).** These already hold
+  `EVIOCGRAB` on the physical nodes, so the guard's grab is refused (`EBUSY`), and
+  their injected output is a virtual device the guard must not grab. On such a
+  machine the block is ineffective; the host warns instead of hiding it. Out of
+  scope to defeat.
+- **Another grabber (`omarchy-rdp-guard`, Sunshine, QEMU passthrough).** Same
+  `EBUSY`: only one holder may grab a device. Run at most one at a time.
+- **Manual lock while grabbed.** If the remote user triggers a compositor lock,
+  with input grabbed neither side can type the password until the session is
+  released. Idle-lock is inhibited; the manual-lock edge is the remote user's own
+  choice.
+
+`tailremote-guard` is **Linux / Hyprland-only** and only engages while
+`privacyHidePhysical` is on.
+
 ### Manual verification (needs a real remote client)
 
 The end-to-end behaviour requires an Android app or desktop viewer and is checked

@@ -280,10 +280,22 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
                      warn[0] ? warn : "privacy activation failed");
             pthread_mutex_unlock(&host->mu);
         } else {
-            /* A later successful activation clears any stale warning. */
+            /* Activation succeeded, but the controller still fills `warn` when
+               the physical-input grab is degraded (1) or unavailable (-1):
+               warn-and-continue, so surface it rather than leave the block
+               silently incomplete. A clean activation clears any stale warning.
+               (Lock order is privacy_mu -> host->mu, as above.) */
             pthread_mutex_lock(&host->mu);
-            host->last_session_error[0] = '\0';
+            if (warn[0]) {
+                snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
+                         warn);
+            } else {
+                host->last_session_error[0] = '\0';
+            }
             pthread_mutex_unlock(&host->mu);
+            if (warn[0]) {
+                fprintf(stderr, "tailremote: privacy: %s\n", warn);
+            }
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
@@ -886,9 +898,11 @@ void tr_host_stop(tr_host_t *host) {
     tr_host_sync_sleep_inhibit(host);
 
     /* Restore the physical display on clean shutdown; the reaper (the normal
-       release path) is already stopped by this point. Clear the crash marker so
-       this clean exit is not misread as a crash on next start — but only when
-       the restore actually succeeded; a failure leaves it for recovery. */
+       release path) is already stopped by this point. tr_privacy_deactivate
+       also releases the physical-input grab (unblock_input), so a stop can
+       never leave the keyboard/pointer dead. Clear the crash marker so this
+       clean exit is not misread as a crash on next start — but only when the
+       restore actually succeeded; a failure leaves it for recovery. */
     pthread_mutex_lock(&host->privacy_mu);
     int restore_rc = tr_privacy_deactivate(&host->privacy);
     pthread_mutex_unlock(&host->privacy_mu);

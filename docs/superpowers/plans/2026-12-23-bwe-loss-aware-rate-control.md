@@ -4,7 +4,7 @@
 
 **Goal:** Eliminate `tailrtc` BWE `target_bps` overshoot and oscillation (10–17 Mbps swings) on shallow-buffer / loss-based links with flat RTT, without starving clean LAN/WAN links or breaking idle/ALR stability.
 
-**Architecture:** Confine all rate-control changes to `tailrtc/src/tailrtc_bwe.h` and `tailrtc/src/bwe.c` using Approach E: (A) add loss-controller clean-streak hysteresis and time-scaled gradual recovery instead of snapping `loss_target_bps` to `max_bps`; (B) add two-tier loss reaction (4% confirmed over 2 consecutive windows, 8% immediate) with meaningful cuts and sparse-loss protection; (C) decay `acked_bps` after >350 ms of zero-ack feedback, add a 3-second decaying `goodput_bps` estimator, tighten upward AIMD/recovery bounds, and remove the 18 Mbps LAN initial-RTT bump. Prove every mechanism via TDD in `tailrtc/tests/test_bwe.c` and `tailrtc/tests/test_bwe_chaos.c`, verify via Release + ASan/UBSan + host E2E clamp sweep, then remove the temporary diagnostic clamp while keeping read-only `/api/status` counters.
+**Architecture:** Confine all rate-control changes to `tailrtc/src/tailrtc_bwe.h` and `tailrtc/src/bwe.c` using Approach E: (A) add loss-controller clean-streak hysteresis and time-scaled gradual recovery instead of snapping `loss_target_bps` to `max_bps`; (B) add two-tier loss reaction (4% confirmed over 2 consecutive windows at `0.85` cut, 8%+ immediate at `clamp(0.94 - 0.50 * loss_rate, 0.75, 0.88)`) with sparse-loss protection; (C) decay `acked_bps` after >350 ms of zero-ack feedback, add a 3-second decaying `goodput_bps` estimator, tighten upward AIMD/recovery bounds, and remove the 18 Mbps LAN initial-RTT bump. Prove every mechanism via TDD in `tailrtc/tests/test_bwe.c` and `tailrtc/tests/test_bwe_chaos.c`, verify via Release + ASan/UBSan + host E2E clamp sweep, then remove the temporary diagnostic clamp while keeping read-only `/api/status` counters.
 
 **Tech Stack:** C11, `tailrtc` (`bwe.c`, `tailrtc_bwe.h`), CMake + Ninja + OpenSSL 3 (`-DTAILRTC_CRYPTO_BACKEND=openssl`), `ctest` (Release + ASan/UBSan).
 
@@ -42,7 +42,7 @@ Failure modes the spec implies that must be pinned by named tests before approva
 
 ---
 
-### Task 1: Loss-controller hysteresis and smooth recovery (Approach A)
+### Task 1: Loss-controller hysteresis and smooth recovery (Approach A) — *Already committed at `c9a7c05`*
 
 **Files:**
 - Modify: `tailrtc/src/tailrtc_bwe.h`
@@ -56,44 +56,11 @@ Failure modes the spec implies that must be pinned by named tests before approva
   - `int64_t last_loss_recover_us;`
   - Constant in `tailrtc/src/bwe.c`: `#define BWE_LOSS_HOLD_US 1500000LL` (1.5 s sustained clean hold before recovery starts).
 
-- [ ] **Step 1: Write the failing test** `test_loss_hysteresis_no_snap_and_clean_recovery(void)` in `tailrtc/tests/test_bwe.c` and call it from `main()`.
-  - Establish a `10 Mbps` clean baseline (`15` batches of `100` × `1250 B` packets at `1000 us` spacing = `100 ms` per batch).
-  - Trigger a `20%` loss cut (`100` packets, every 5th lost) so `loss_target_bps` cuts below `10 Mbps` (`cut_bps < 10000000u`).
-  - Feed `5` clean `< 2%` windows (`0` lost out of `100`, `500 ms < BWE_LOSS_HOLD_US`): assert `bwe.loss_target_bps == cut_bps` on every window (must **not** snap to `max_bps`).
-  - Feed `120` clean `10 Mbps` windows (`12 s` at `100 ms`/batch): assert monotonic recovery with bounded step size (`<= prev * 1.15 + 150000.0`, verifying no 1.0 s step jump at hold expiry) and `bwe.loss_target_bps >= 22500000u` (`>= 0.90 * max_bps`).
-
-- [ ] **Step 2: Configure and run to verify RED.**
-
-```bash
-cmake -S tailrtc -B /tmp/tailrtc-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAILRTC_CRYPTO_BACKEND=openssl
-cmake --build /tmp/tailrtc-rel --target test_bwe
-/tmp/tailrtc-rel/test_bwe
-```
-Expected: FAIL at `bwe.loss_target_bps == cut_bps` because `bwe.c:676` snaps `loss_target_bps = bwe->max_bps` on the first clean window.
-
-- [ ] **Step 3: Add `loss_clean_since_us` and `last_loss_recover_us` to `tailrtc_bwe_t` (`tailrtc/src/tailrtc_bwe.h`) and implement hysteresis in `loss_controller_update` (`tailrtc/src/bwe.c:631-687`).**
-  - On a loss cut, reset `bwe->loss_clean_since_us = 0; bwe->last_loss_recover_us = 0;`.
-  - When `loss_rate >= 0.04 && !sparse_sample`, reset `bwe->loss_clean_since_us = 0; bwe->last_loss_recover_us = 0;` (remove the old `loss_rate <= 0.08` `1.35× + 500k` block at `bwe.c:677-681`).
-  - When `loss_rate < 0.025 && bwe->loss_target_bps < bwe->max_bps`:
-    - If `bwe->loss_clean_since_us == 0`, set `bwe->loss_clean_since_us = now_us; bwe->last_loss_recover_us = now_us;`.
-    - Else if `(now_us - bwe->loss_clean_since_us) < BWE_LOSS_HOLD_US || bwe->qdelay_ms >= 85.0`, update `bwe->last_loss_recover_us = now_us;` (prevents a 1.0 s step jump when hold expires).
-    - Else compute `dt_sec = clamp((now_us - bwe->last_loss_recover_us) / 1e6, 0.0, 1.0)`; if `dt_sec > 0.0`, set `recovered = (double)bwe->loss_target_bps * pow(1.35, dt_sec) + 350000.0 * dt_sec`, update `bwe->loss_target_bps = clamp_u32(recovered, bwe->min_bps, bwe->max_bps)`, and set `bwe->last_loss_recover_us = now_us;`.
-  - In `[0.025, 0.04)` or sparse while `loss_target_bps < max_bps`, set `bwe->last_loss_recover_us = now_us;` (pause recovery without wiping `loss_clean_since_us`).
-  - When `bwe->loss_target_bps >= bwe->max_bps`, clear `loss_clean_since_us = 0; last_loss_recover_us = 0;`.
-
-- [ ] **Step 4: Run `test_bwe` and `test_bwe_chaos` to verify GREEN.**
-
-```bash
-cmake --build /tmp/tailrtc-rel --target test_bwe test_bwe_chaos && ctest --test-dir /tmp/tailrtc-rel -R "test_bwe" --output-on-failure
-```
-Expected: PASS (`test_bwe` + `test_bwe_chaos` 200/200 seeds).
-
-- [ ] **Step 5: Commit.**
-
-```bash
-git add tailrtc/src/tailrtc_bwe.h tailrtc/src/bwe.c tailrtc/tests/test_bwe.c
-git commit -m "tailrtc/bwe: add loss-controller hysteresis and gradual recovery"
-```
+- [x] **Step 1: Write the failing test** `test_loss_hysteresis_no_snap_and_clean_recovery(void)` in `tailrtc/tests/test_bwe.c` and call it from `main()`.
+- [x] **Step 2: Configure and run to verify RED.**
+- [x] **Step 3: Add `loss_clean_since_us` and `last_loss_recover_us` to `tailrtc_bwe_t` and implement hysteresis in `loss_controller_update`.**
+- [x] **Step 4: Run `test_bwe` and `test_bwe_chaos` to verify GREEN.**
+- [x] **Step 5: Commit** (`c9a7c05`).
 
 ---
 
@@ -109,40 +76,42 @@ git commit -m "tailrtc/bwe: add loss-controller hysteresis and gradual recovery"
 - Produces:
   - Field in `tailrtc_bwe_t` (`tailrtc/src/tailrtc_bwe.h`): `uint8_t loss_mod_streak;`
   - Constant in `tailrtc/src/bwe.c`: `#define BWE_LOSS_REACT_THRESH 0.04`
-  - Updated `sparse_sample = (total < 20u || bwe->loss_win_lost < 3u)`, two-tier trigger (`loss_rate >= 0.08` immediate, `[0.04, 0.08)` with `loss_win_lost >= 4u` confirmed over `loss_mod_streak >= 2u`), cut factor `clamp(0.90 - 0.75 * loss_rate, 0.65, 0.88)`, and `12000000.0` LAN start in `tailrtc_bwe_on_initial_rtt` (`bwe.c:96`).
+  - Updated `sparse_sample = (total < 20u || bwe->loss_win_lost < 3u)`, two-tier trigger (`loss_rate >= 0.08` immediate, `[0.04, 0.08)` with `loss_win_lost >= 4u` confirmed over `loss_mod_streak >= 2u`), separated cut factor (`0.85` for moderate `< 0.08`; `clamp(0.94 - 0.50 * loss_rate, 0.75, 0.88)` for immediate `>= 0.08`), and `12000000.0` LAN start in `tailrtc_bwe_on_initial_rtt` (`bwe.c:97`).
+  - Spec-conformant `build_twcc_lossy` helper in `tailrtc/tests/test_bwe.c:1221-1259` (all status chunks emitted first, then all delta bytes in packet order; fixes the chunk/delta interleaving bug in place so Task 1, Task 2, and Task 3 tests all use the single valid helper).
 
-- [ ] **Step 1: Write the failing tests** in `tailrtc/tests/test_bwe.c` and register both in `main()`:
+- [ ] **Step 1: Fix `build_twcc_lossy` in place (`tailrtc/tests/test_bwe.c:1221-1259`) to emit all status chunks before all delta bytes, then write the two failing tests** in `tailrtc/tests/test_bwe.c` and register both in `main()`:
   - `test_loss_responsive_moderate_loss_and_sparse_guard(void)`:
-    - Part A (sparse + stochastic 1.5% mild loss): drive at `10 Mbps`, feed `15` pkts with `2` lost (assert `loss_target_bps == 25000000u`), then run `100` windows of `100` packets (`~10 s`) with deterministic PRNG `1.5%` random drops; assert `cuts <= 2` and `bwe.loss_target_bps >= 20000000u`.
+    - Part A (sparse + stochastic 1.5% mild loss): drive with `build_twcc_lossy` at `10 Mbps`, feed `15` pkts with `2` lost (assert `loss_target_bps == 25000000u`), then run `100` windows of `100` packets (`~10 s`) with deterministic PRNG `1.5%` random drops; assert `cuts <= 2` and `bwe.loss_target_bps >= 20000000u`.
     - Part B (sustained 5% loss): drive at `10 Mbps`, feed `6` windows of `100` packets with `5` lost (`5%` loss, `250 ms` spacing); assert `bwe.loss_target_bps <= (uint32_t)(0.90 * (double)before)`.
   - `test_loss_based_bottleneck_low_delay(void)`:
-    - Initialize `tailrtc_bwe_init(&bwe, 300000u, 50000000u);` and call `tailrtc_bwe_on_initial_rtt(&bwe, 6.0, &init_bps);` (exercises the `max_bps = 50M` host path).
-    - Simulate 16 s at 60 fps over an `8.0 Mbps` shallow-buffer FIFO (`qmax_us = 10000LL`, flat `one_way_us = 3000LL` -> `qdelay <= 10 ms`), cycling `2.5 s` motion (`18 Mbps` demand) and `1.5 s` static pause (`1.5 Mbps` demand).
+    - Initialize `tailrtc_bwe_init(&bwe, 300000u, 50000000u);`, call `tailrtc_bwe_on_initial_rtt(&bwe, 6.0, &init_bps);` and `tailrtc_bwe_on_rtt(&bwe, 6.0, 1000000LL);`.
+    - Simulate `16 s` at `60 fps` (`frame_us = 16667LL`) over an `8.0 Mbps` shallow-buffer FIFO (`qmax_us = 10000LL`, flat `one_way_us = 3000LL`, `4 ms` intra-frame packet burst pacing `pace_span_us = 4000LL` matching `run_two_phase_link_sim` at `test_bwe.c:1022`), cycling `2.5 s` motion (`18 Mbps` demand) and `1.5 s` static pause (`1.5 Mbps` demand).
     - Measure `min_target`, `max_target`, and `post_loss` over `t = 4.0 s .. 16.0 s`: assert `max_target <= 10500000u`, `min_target >= 4000000u`, and `post_loss < 0.05`.
 
-- [ ] **Step 2: Run to verify RED.**
+- [ ] **Step 2: Run to verify RED** against Task 1 (`c9a7c05`).
 
 ```bash
+cmake -S tailrtc -B /tmp/tailrtc-rel -G Ninja -DCMAKE_BUILD_TYPE=Release -DTAILRTC_CRYPTO_BACKEND=openssl
 cmake --build /tmp/tailrtc-rel --target test_bwe && /tmp/tailrtc-rel/test_bwe
 ```
-Expected: FAIL — `5%` loss is ignored (`> 0.10`) in Part B and `test_loss_based_bottleneck_low_delay` fails `post_loss < 0.05` (~10.56% loss).
+Expected: FAIL — `5%` loss is ignored (`> 0.10`) in Part B and `test_loss_based_bottleneck_low_delay` fails `post_loss < 0.05` (measured `~7.25%` loss on `c9a7c05`).
 
-- [ ] **Step 3: Implement two-tier loss reaction and 12 Mbps LAN initial RTT.**
+- [ ] **Step 3: Implement two-tier loss reaction, separated cut factor, and 12 Mbps LAN initial RTT.**
   - Add `uint8_t loss_mod_streak;` to `tailrtc_bwe_t` (`tailrtc/src/tailrtc_bwe.h`).
-  - In `tailrtc_bwe_on_initial_rtt` (`tailrtc/src/bwe.c:96`), replace `(bwe->max_bps >= 30000000u) ? 18000000.0 : 12000000.0` with `12000000.0`.
-  - In `loss_controller_update` (`tailrtc/src/bwe.c:649-674`):
+  - In `tailrtc_bwe_on_initial_rtt` (`tailrtc/src/bwe.c:97`), replace `(bwe->max_bps >= 30000000u) ? 18000000.0 : 12000000.0` with `12000000.0`.
+  - In `loss_controller_update` (`tailrtc/src/bwe.c:650-700`):
     - `int sparse_sample = (total < 20u || bwe->loss_win_lost < 3u);`
     - `int mod_hit = (!sparse_sample && loss_rate >= BWE_LOSS_REACT_THRESH && loss_rate < 0.08 && bwe->loss_win_lost >= 4u);`
     - Update `loss_mod_streak` (increment up to 255 on `mod_hit`, else reset to `0`).
     - `int loss_trigger = !sparse_sample && !is_idle_alr && (loss_rate >= 0.08 || (mod_hit && bwe->loss_mod_streak >= 2u));`
-    - On trigger: `factor = clamp(0.90 - 0.75 * loss_rate, 0.65, 0.88)`; `base` uses `bwe->acked_bps` when `acked_bps > 0.0 && acked_bps < (double)target_bps && (qdelay_ms > 100.0 || (sent_bps >= 0.65 * (double)target_bps && loss_rate >= 0.08))`, else `(double)bwe->target_bps`; reset `loss_clean_since_us = 0`, `last_loss_recover_us = 0`, `loss_mod_streak = 0`.
+    - On trigger: `double factor = (loss_rate < 0.08) ? 0.85 : (0.94 - 0.50 * loss_rate);` clamped to `[0.75, 0.88]` (keeps `BUFFERBLOAT_LOSS` seed 191 above collapse so 9 s `INV1_NO_STARVATION_UTIL` passes 200/200); `base` uses `bwe->acked_bps` when `acked_bps > 0.0 && acked_bps < (double)target_bps && (qdelay_ms > 100.0 || (sent_bps >= 0.65 * (double)target_bps && loss_rate >= 0.08))`, else `(double)bwe->target_bps`; reset `loss_clean_since_us = 0`, `last_loss_recover_us = 0`, `loss_mod_streak = 0`.
 
-- [ ] **Step 4: Run `test_bwe` and `test_bwe_chaos` to verify GREEN.**
+- [ ] **Step 4: Run full `tailrtc` Release suite (including 200-seed `test_bwe_chaos`) to verify GREEN.**
 
 ```bash
-cmake --build /tmp/tailrtc-rel --target test_bwe test_bwe_chaos && ctest --test-dir /tmp/tailrtc-rel -R "test_bwe" --output-on-failure
+cmake --build /tmp/tailrtc-rel && ctest --test-dir /tmp/tailrtc-rel --output-on-failure
 ```
-Expected: PASS.
+Expected: 9/9 PASS, including `test_bwe` (`post_loss ~4.12% < 5%`, `cuts == 0` on 1.5% mild loss) and `test_bwe_chaos: 200/200 PASS`.
 
 - [ ] **Step 5: Commit.**
 
@@ -173,7 +142,7 @@ git commit -m "tailrtc/bwe: add two-tier loss reaction, 12M LAN init, and shallo
     - `#define BWE_GOODPUT_BUCKET_US 250000LL`
     - `static void goodput_estimator_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t acked_bytes);`
 
-- [ ] **Step 1: Write the failing tests** in `tailrtc/tests/test_bwe.c` and `tailrtc/tests/test_bwe_chaos.c`:
+- [ ] **Step 1: Write the failing tests** in `tailrtc/tests/test_bwe.c` (using Task 2's spec-conformant `build_twcc_lossy` helper) and `tailrtc/tests/test_bwe_chaos.c`:
   - In `tailrtc/tests/test_bwe.c`, add `test_idle_goodput_cap_prevents_unacked_ramp(void)` and register in `main()`:
     - Part A (bursty low-rate static screen): run `1.2 s` static `1.2 Mbps`, then `8` cycles of (`200 ms` `6.0 Mbps` burst + `1.3 s` `1.2 Mbps` static, avg `~1.84 Mbps`); assert `bwe.target_bps <= 10500000u`.
     - Part B (zero-ack silence decay): ramp at `10 Mbps` for `36` batches (`>= 12 Mbps` and `< 22 Mbps`), then feed `13` rounds (`3.25 s` at `250 ms` intervals) of TWCC feedback with `0` newly acked bytes (`sym=3` on already-acked `seq - 1`), recording `settled_bps` at `r == 2` (after `> 350 ms` ack window expires); assert `bwe.acked_bps == 0.0`, `bwe.goodput_bps == 0.0`, and `bwe.target_bps == settled_bps` (freezes growth without collapsing).

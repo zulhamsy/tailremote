@@ -46,6 +46,12 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct);
 bool tr_settings_load_privacy_hide_physical(void);
 bool tr_settings_save_privacy_hide_physical(bool on);
 
+#define TR_PRIVACY_TEXT_DEFAULT "Remote session active\n{client} · since {since}"
+#define TR_PRIVACY_TEXT_MAX 512
+
+bool tr_settings_load_privacy_text(char *out, size_t cap);
+bool tr_settings_save_privacy_text(const char *text);
+
 #ifdef __cplusplus
 }
 #endif

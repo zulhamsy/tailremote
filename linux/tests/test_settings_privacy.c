@@ -25,6 +25,12 @@ int main(void) {
     assert(mkdtemp(dir));
     setenv("XDG_CONFIG_HOME", dir, 1); /* match tr_settings_config_dir() */
     assert(tr_settings_load_privacy_hide_physical() == false); /* default off */
+
+    /* privacyText: a fresh config yields the built-in default. */
+    char ptext[256];
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, TR_PRIVACY_TEXT_DEFAULT) == 0);
+
     assert(tr_settings_save_privacy_hide_physical(true));
     assert(tr_settings_load_privacy_hide_physical() == true);
     assert(tr_settings_save_privacy_hide_physical(false));
@@ -47,6 +53,36 @@ int main(void) {
 
     assert(tr_settings_save_privacy_hide_physical(false));
     assert(tr_settings_load_share_tab_is_direct() == true); /* kept by save_privacy */
+
+    /* privacyText: round-trip, escaping, and sibling-key preservation. */
+    assert(tr_settings_save_privacy_text("X {now}"));
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "X {now}") == 0);
+
+    /* The default (contains a newline and a non-ASCII char) survives JSON. */
+    assert(tr_settings_save_privacy_text(TR_PRIVACY_TEXT_DEFAULT));
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, TR_PRIVACY_TEXT_DEFAULT) == 0);
+
+    assert(tr_settings_save_privacy_text("X {now}"));
+
+    /* Each sibling setter must keep the text... */
+    assert(tr_settings_save_privacy_hide_physical(true));
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "X {now}") == 0); /* kept by save_privacy_hide_physical */
+
+    assert(tr_settings_save_direct(&ds));
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "X {now}") == 0); /* kept by save_direct */
+
+    assert(tr_settings_save_share_tab_is_direct(true));
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "X {now}") == 0); /* kept by save_share_tab */
+
+    /* ...and the text setter must keep the siblings. */
+    assert(tr_settings_save_privacy_text("Z"));
+    assert(tr_settings_load_privacy_hide_physical() == true);
+    assert(tr_settings_load_share_tab_is_direct() == true);
 
     cleanup_config(dir);
     unsetenv("XDG_CONFIG_HOME");

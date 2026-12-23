@@ -148,6 +148,54 @@ static bool ev_is_grabbed_path(const tr_guard_evdev_t *ev, const char *path) {
     return false;
 }
 
+/* Append a refused node to last_error. The device name is preferred; a nameless
+   (or undescribed) node falls back to its devnode path so the label is never
+   empty. */
+static void ev_record_refused(tr_guard_evdev_t *ev, const char *fallback_path,
+                              const tr_guard_device_t *dev) {
+    const char *label = (dev != NULL && dev->name[0] != '\0') ? dev->name : fallback_path;
+    if (label == NULL || label[0] == '\0') label = "unknown";
+    const size_t used = strlen(ev->last_error);
+    if (used < TR_GUARD_LAST_ERROR_CAP - 1) {
+        snprintf(ev->last_error + used, TR_GUARD_LAST_ERROR_CAP - used,
+                 "%s%s", used ? " " : "", label);
+    }
+}
+
+/* Attempt to grab one devnode. Returns true when a node was grabbed. An
+   already-grabbed path or an ungrabbable node is skipped; a node that cannot be
+   opened or whose grab is refused is named in last_error (never silent). */
+static bool ev_try_grab_path(tr_guard_evdev_t *ev, const char *path) {
+    if (ev_is_grabbed_path(ev, path)) return false;
+    if (ev->node_count >= TR_GUARD_MAX_DEVICES) return false;
+    if (ev->ops->open_node == NULL) return false;
+
+    const int fd = ev->ops->open_node(path);
+    if (fd < 0) {
+        ev_record_refused(ev, path, NULL);
+        return false;
+    }
+
+    tr_guard_device_t dev;
+    memset(&dev, 0, sizeof(dev));
+    const bool described = (ev->ops->describe != NULL) && ev->ops->describe(fd, &dev);
+    if (!described || !tr_guard_device_is_grabbable(&dev)) {
+        if (ev->ops->close_node != NULL) ev->ops->close_node(fd);
+        return false;
+    }
+
+    if (ev->ops->grab != NULL && ev->ops->grab(fd) == 0) {
+        struct tr_guard_node *node = &ev->nodes[ev->node_count++];
+        node->fd = fd;
+        snprintf(node->path, sizeof(node->path), "%s", path);
+        return true;
+    }
+
+    if (ev->ops->close_node != NULL) ev->ops->close_node(fd);
+    ev_record_refused(ev, path, &dev);
+    return false;
+}
+
 tr_guard_evdev_t *tr_guard_evdev_new(const tr_guard_evdev_ops_t *ops) {
     tr_guard_evdev_t *ev = calloc(1, sizeof(*ev));
     if (ev == NULL) return NULL;
@@ -186,43 +234,8 @@ int tr_guard_evdev_grab_all(tr_guard_evdev_t *ev) {
                       ? ev->ops->list_nodes(paths, TR_GUARD_MAX_DEVICES)
                       : 0;
 
-    for (int i = 0; i < n && ev->node_count < TR_GUARD_MAX_DEVICES; i++) {
-        if (ev_is_grabbed_path(ev, paths[i])) continue;
-
-        const int fd = (ev->ops->open_node != NULL) ? ev->ops->open_node(paths[i]) : -1;
-        if (fd < 0) {
-            /* Cannot inspect it; report it so a partial/blocked grab is never
-               silent (warn-and-continue policy). */
-            const size_t used = strlen(ev->last_error);
-            if (used < TR_GUARD_LAST_ERROR_CAP - 1) {
-                snprintf(ev->last_error + used, TR_GUARD_LAST_ERROR_CAP - used,
-                         "%s%s", used ? " " : "", paths[i]);
-            }
-            continue;
-        }
-
-        tr_guard_device_t dev;
-        memset(&dev, 0, sizeof(dev));
-        const bool described = (ev->ops->describe != NULL) && ev->ops->describe(fd, &dev);
-        if (!described || !tr_guard_device_is_grabbable(&dev)) {
-            if (ev->ops->close_node != NULL) ev->ops->close_node(fd);
-            continue;
-        }
-
-        if (ev->ops->grab != NULL && ev->ops->grab(fd) == 0) {
-            struct tr_guard_node *node = &ev->nodes[ev->node_count++];
-            node->fd = fd;
-            snprintf(node->path, sizeof(node->path), "%s", paths[i]);
-        } else {
-            if (ev->ops->close_node != NULL) ev->ops->close_node(fd);
-            /* Record the refused node; the caller reports a DEGRADED grab. */
-            const char *label = dev.name[0] != '\0' ? dev.name : dev.path;
-            const size_t used = strlen(ev->last_error);
-            if (used < TR_GUARD_LAST_ERROR_CAP - 1) {
-                snprintf(ev->last_error + used, TR_GUARD_LAST_ERROR_CAP - used,
-                         "%s%s", used ? " " : "", label);
-            }
-        }
+    for (int i = 0; i < n; i++) {
+        ev_try_grab_path(ev, paths[i]);
     }
 
     ev->grabbed = ev->node_count > 0;
@@ -247,28 +260,28 @@ int tr_guard_evdev_hotplug_fd(const tr_guard_evdev_t *ev) {
 }
 
 void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev) {
-    if (ev == NULL || !ev->grabbed || ev->monitor == NULL) return;
+    if (ev == NULL || !ev->grabbed) return;
+
+    /* Test seam: a fake surface may drive hotplug directly. */
+    if (ev->ops->list_hotplug != NULL) {
+        char paths[TR_GUARD_MAX_DEVICES][TR_GUARD_DEV_PATH_CAP];
+        const int n = ev->ops->list_hotplug(paths, TR_GUARD_MAX_DEVICES);
+        for (int i = 0; i < n; i++) {
+            ev_try_grab_path(ev, paths[i]);
+        }
+        return;
+    }
+
+    if (ev->monitor == NULL) return;
 
     struct udev_device *device;
     while ((device = udev_monitor_receive_device(ev->monitor)) != NULL) {
         const char *action = udev_device_get_action(device);
         const char *devnode = udev_device_get_devnode(device);
-        if (action != NULL && devnode != NULL && strcmp(action, "add") == 0 &&
-            !ev_is_grabbed_path(ev, devnode) && ev->node_count < TR_GUARD_MAX_DEVICES) {
-            const int fd = (ev->ops->open_node != NULL) ? ev->ops->open_node(devnode) : -1;
-            if (fd >= 0) {
-                tr_guard_device_t dev;
-                memset(&dev, 0, sizeof(dev));
-                const bool ok = (ev->ops->describe != NULL) && ev->ops->describe(fd, &dev);
-                if (ok && tr_guard_device_is_grabbable(&dev) && ev->ops->grab != NULL &&
-                    ev->ops->grab(fd) == 0) {
-                    struct tr_guard_node *node = &ev->nodes[ev->node_count++];
-                    node->fd = fd;
-                    snprintf(node->path, sizeof(node->path), "%s", devnode);
-                } else if (ev->ops->close_node != NULL) {
-                    ev->ops->close_node(fd);
-                }
-            }
+        if (action != NULL && devnode != NULL && strcmp(action, "add") == 0) {
+            /* Same handling as grab_all, so a refused hotplugged device is named
+               in last_error rather than going unblocked unnoticed. */
+            ev_try_grab_path(ev, devnode);
         }
         udev_device_unref(device);
     }

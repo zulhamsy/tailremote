@@ -47,6 +47,10 @@ typedef struct {
     int (*grab)(int fd);
     /* Release any grab and close the fd. */
     void (*close_node)(int fd);
+    /* Optional hotplug source for tests: fill paths[0..cap) with newly added
+       devnodes and return their count. The production backend leaves this NULL
+       and drains the udev netlink monitor instead. */
+    int (*list_hotplug)(char paths[][TR_GUARD_DEV_PATH_CAP], int cap);
 } tr_guard_evdev_ops_t;
 
 /* Allocate a backend. ops == NULL uses the production evdev/udev surface. */

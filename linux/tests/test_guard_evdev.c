@@ -25,10 +25,14 @@ static int g_node_n;
 static int g_open_n;
 static int g_open_by_node[FAKE_MAX];
 static int g_close_n;
+static const char *g_hotplug_path[FAKE_MAX];
+static int g_hotplug_n;
 
 static void fake_reset(void) {
     g_node_n = g_open_n = g_close_n = 0;
+    g_hotplug_n = 0;
     memset(g_open_by_node, 0, sizeof(g_open_by_node));
+    memset(g_hotplug_path, 0, sizeof(g_hotplug_path));
     memset(g_path, 0, sizeof(g_path));
     memset(g_name, 0, sizeof(g_name));
     memset(g_bus, 0, sizeof(g_bus));
@@ -75,7 +79,8 @@ static bool fake_describe(int fd, tr_guard_device_t *out) {
     const int i = fd - 100;
     if (i < 0 || i >= g_node_n) return false;
     memset(out, 0, sizeof(*out));
-    snprintf(out->path, sizeof(out->path), "%s", g_path[i]);
+    /* Production describe cannot know the devnode and leaves out->path empty;
+       the fake mirrors that so path-fallback bugs are not masked. */
     snprintf(out->name, sizeof(out->name), "%s", g_name[i]);
     out->bus = g_bus[i];
     out->has_keys = g_keys[i];
@@ -94,12 +99,23 @@ static void fake_close_node(int fd) {
     g_close_n++;
 }
 
+/* Hotplug source: nodes that appeared since the last grab. */
+static int fake_list_hotplug(char paths[][TR_GUARD_DEV_PATH_CAP], int cap) {
+    int n = g_hotplug_n < cap ? g_hotplug_n : cap;
+    for (int i = 0; i < n; i++) {
+        strncpy(paths[i], g_hotplug_path[i], TR_GUARD_DEV_PATH_CAP - 1);
+        paths[i][TR_GUARD_DEV_PATH_CAP - 1] = '\0';
+    }
+    return n;
+}
+
 static const tr_guard_evdev_ops_t k_fake_ops = {
     .list_nodes = fake_list_nodes,
     .open_node = fake_open_node,
     .describe = fake_describe,
     .grab = fake_grab,
     .close_node = fake_close_node,
+    .list_hotplug = fake_list_hotplug,
 };
 
 /* ---- predicate ------------------------------------------------------------ */
@@ -202,6 +218,55 @@ static void test_grab_partial(void) {
     tr_guard_evdev_free(ev);
 }
 
+static void test_refusal_label_is_never_empty(void) {
+    /* A grabbable but nameless node that refuses its grab must still be named
+       in last_error via its devnode path (finding: empty refusal label). */
+    fake_reset();
+    fake_node(0, "/dev/input/event0", "", 0x03, true, false, false, -1);
+
+    tr_guard_evdev_t *ev = tr_guard_evdev_new(&k_fake_ops);
+    assert(ev != NULL);
+
+    assert(tr_guard_evdev_grab_all(ev) == -1);
+    assert(!tr_guard_evdev_grabbed(ev));
+    assert(tr_guard_evdev_last_error(ev)[0] != '\0');
+    assert(strstr(tr_guard_evdev_last_error(ev), "/dev/input/event0") != NULL);
+
+    tr_guard_evdev_free(ev);
+}
+
+static void test_grab_new_records_refusals(void) {
+    /* Hotplug must be as loud as grab_all: a refused or unopenable device is
+       named, while an ungrabbable (virtual) device is filtered and not named. */
+    fake_reset();
+    fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, false, 0);
+
+    tr_guard_evdev_t *ev = tr_guard_evdev_new(&k_fake_ops);
+    assert(ev != NULL);
+    assert(tr_guard_evdev_grab_all(ev) == 1);
+    assert(tr_guard_evdev_last_error(ev)[0] == '\0');
+
+    /* Three devices appear: a refused keyboard, an unopenable node, and a
+       virtual pointer that must be ignored. */
+    fake_node(1, "/dev/input/event1", "hotplug-kbd", 0x03, true, false, false, -1);
+    fake_node(2, "/dev/input/event2", "uinput-remote", 0x06, true, true, false, 0);
+    g_hotplug_path[0] = "/dev/input/event1"; /* refused */
+    g_hotplug_path[1] = "/dev/input/event9"; /* never registered: open fails */
+    g_hotplug_path[2] = "/dev/input/event2"; /* virtual: filtered */
+    g_hotplug_n = 3;
+
+    tr_guard_evdev_grab_new(ev);
+
+    const char *err = tr_guard_evdev_last_error(ev);
+    assert(strstr(err, "hotplug-kbd") != NULL);          /* refused, named */
+    assert(strstr(err, "/dev/input/event9") != NULL);    /* unopenable, named */
+    assert(strstr(err, "uinput-remote") == NULL);        /* filtered, silent */
+    assert(tr_guard_evdev_grabbed(ev));                  /* original grab kept */
+
+    tr_guard_evdev_ungrab(ev);
+    tr_guard_evdev_free(ev);
+}
+
 static void test_ungrab(void) {
     fake_reset();
     fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, false, 0);
@@ -229,6 +294,8 @@ int main(void) {
     test_grab_all_success();
     test_grab_all_all_refused();
     test_grab_partial();
+    test_refusal_label_is_never_empty();
+    test_grab_new_records_refusals();
     test_ungrab();
 
     puts("test_guard_evdev: all passed");

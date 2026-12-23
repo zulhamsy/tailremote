@@ -1,5 +1,6 @@
 /* linux/tests/test_privacy_text.c */
 #include "host/tr_privacy_text.h"
+#include "panel/tr_privacy_surface_pure.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -175,6 +176,47 @@ static void test_split_lines_bounded_copy(void) {
     assert(lines[0][TR_PRIVACY_TEXT_LINE_CAP - 1] == '\0');
 }
 
+static void test_pick_free_buffer(void) {
+    bool all_free[3] = { false, false, false };
+    assert(tr_privacy_pick_free_buffer(all_free, 3) == 0);
+
+    bool first_busy[3] = { true, false, false };
+    assert(tr_privacy_pick_free_buffer(first_busy, 3) == 1);
+
+    bool none_free[2] = { true, true };
+    assert(tr_privacy_pick_free_buffer(none_free, 2) == -1);
+
+    assert(tr_privacy_pick_free_buffer(NULL, 2) == -1);
+    assert(tr_privacy_pick_free_buffer(all_free, 0) == -1);
+}
+
+static void test_clamp_scale(void) {
+    assert(tr_privacy_clamp_scale(0) == 1);
+    assert(tr_privacy_clamp_scale(-3) == 1);
+    assert(tr_privacy_clamp_scale(1) == 1);
+    assert(tr_privacy_clamp_scale(2) == 2);
+    assert(tr_privacy_clamp_scale(3) == 3);
+}
+
+static void test_physical_size(void) {
+    int w = 0, h = 0, stride = 0;
+
+    tr_privacy_physical_size(1920, 1080, 1, &w, &h, &stride);
+    assert(w == 1920 && h == 1080 && stride == 1920 * 4);
+
+    /* 2x HiDPI: the buffer doubles in each dimension; stride follows physical. */
+    tr_privacy_physical_size(1920, 1080, 2, &w, &h, &stride);
+    assert(w == 3840 && h == 2160 && stride == 3840 * 4);
+
+    /* A scale below 1 is floored to 1 (0 before wl_output.scale arrives). */
+    tr_privacy_physical_size(100, 50, 0, &w, &h, &stride);
+    assert(w == 100 && h == 50 && stride == 400);
+
+    /* A non-positive logical dimension yields zero (no overflow). */
+    tr_privacy_physical_size(0, 50, 2, &w, &h, &stride);
+    assert(w == 0 && h == 100 && stride == 0);
+}
+
 int main(void) {
     test_full_substitution();
     test_unknown_token_empty();
@@ -187,6 +229,9 @@ int main(void) {
     test_split_lines_empty_preserved();
     test_split_lines_capped_at_eight();
     test_split_lines_bounded_copy();
+    test_pick_free_buffer();
+    test_clamp_scale();
+    test_physical_size();
     puts("ok");
     return 0;
 }

@@ -136,6 +136,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host.c
   src/host/tr_privacy.c
   src/host/tr_privacy_hypr.c
+  src/host/tr_input_guard.c
   src/host/tr_host_http.c
   src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c
@@ -420,6 +421,22 @@ if(BUILD_TESTING)
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   add_test(NAME test_privacy COMMAND test_privacy)
+
+  add_executable(test_input_guard
+    tests/test_input_guard.c
+    src/host/tr_input_guard.c
+  )
+  target_include_directories(test_input_guard PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_input_guard PRIVATE _GNU_SOURCE)
+  target_compile_options(test_input_guard PRIVATE
+    -Wall -Wextra -Werror -UNDEBUG
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_input_guard PRIVATE pthread)
+  add_test(NAME test_input_guard COMMAND test_input_guard)
 
   add_executable(test_guard_auth
     tests/test_guard_auth.c

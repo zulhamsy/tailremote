@@ -1,0 +1,19 @@
+[Unit]
+Description=TailRemote privileged input guard
+Requires=tailremote-guard.socket
+After=tailremote-guard.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tailremote-guard
+RuntimeDirectory=tailremote
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_ADMIN
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

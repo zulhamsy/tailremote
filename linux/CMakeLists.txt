@@ -253,6 +253,33 @@ if(TR_HAS_FRACTIONAL_SCALE)
   target_compile_definitions(tailremote PRIVATE TAILREMOTE_HAS_FRACTIONAL_SCALE=1)
 endif()
 
+# Privileged input guard: a small root system daemon, socket-activated on
+# /run/tailremote/guard.sock. _GNU_SOURCE is required for MSG_NOSIGNAL and
+# struct ucred in the server/auth code.
+add_executable(tailremote-guard
+  src/guard/tr_guard_auth.c
+  src/guard/tr_guard_evdev.c
+  src/guard/tr_guard_server.c
+  src/guard/tr_guard_main.c
+)
+target_include_directories(tailremote-guard PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_definitions(tailremote-guard PRIVATE _GNU_SOURCE)
+target_compile_options(tailremote-guard PRIVATE
+  -Wall -Wextra -Werror
+  $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  $<$<CONFIG:Release>:${TR_RELEASE_OPT_FLAG} -ffunction-sections -fdata-sections -fvisibility=hidden -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -fno-ident -fmerge-all-constants>
+  $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
+)
+target_link_options(tailremote-guard PRIVATE
+  $<$<CONFIG:Release>:-Wl,--gc-sections -Wl,--as-needed -Wl,--build-id=none>
+  $<$<AND:$<CONFIG:Release>,$<BOOL:${TR_HAVE_LD_PACK_REL}>>:-Wl,-z,pack-relative-relocs>
+  $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
+)
+target_link_libraries(tailremote-guard PRIVATE udev systemd)
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(test_input_xkb
@@ -443,6 +470,22 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_guard_server PRIVATE udev systemd pthread)
   add_test(NAME test_guard_server COMMAND test_guard_server)
+
+  add_executable(test_guard_integration
+    tests/test_guard_integration.c
+  )
+  target_include_directories(test_guard_integration PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_guard_integration PRIVATE _GNU_SOURCE)
+  target_compile_options(test_guard_integration PRIVATE
+    -Wall -Wextra -Werror -UNDEBUG
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_guard_integration
+    COMMAND test_guard_integration $<TARGET_FILE:tailremote-guard>
+  )
 
   add_executable(test_vaapi_hevc_geom
     tests/test_vaapi_hevc_geom.c

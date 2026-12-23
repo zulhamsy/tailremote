@@ -6,6 +6,31 @@
 #include <string.h>
 #include <strings.h>
 
+/* Diagnostic only (bitrate-cap sweep). Returns a bitrate ceiling in bps to
+   clamp a session's negotiated max to, or 0 for "no clamp". TAILREMOTE_BWE_MAX_BPS
+   (a bps integer) wins; otherwise the integer inside the file named by
+   TAILREMOTE_BWE_MAX_FILE is used. Read at each offer, so the file can be changed
+   between sessions without restarting the host. Safe to remove once the sweep is
+   done. */
+static uint32_t diag_bitrate_clamp(void) {
+    const char *s = getenv("TAILREMOTE_BWE_MAX_BPS");
+    if (s && s[0]) {
+        long v = strtol(s, NULL, 10);
+        if (v > 0) return (uint32_t)v;
+    }
+    const char *path = getenv("TAILREMOTE_BWE_MAX_FILE");
+    if (path && path[0]) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            long v = 0;
+            int got = fscanf(f, "%ld", &v);
+            fclose(f);
+            if (got == 1 && v > 0) return (uint32_t)v;
+        }
+    }
+    return 0;
+}
+
 static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port, bool switch_direction) {
     if (!peer_dns || !peer_dns[0]) return false;
     const tr_curl_api_t *curl = tr_curl_get();
@@ -131,6 +156,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tr_json_free(body);
         tailhttp_send_error(conn, 400, "Invalid maxBitrateMbps", NULL, false);
         return;
+    }
+    uint32_t diag_cap = diag_bitrate_clamp();
+    if (diag_cap > 0 && diag_cap < max_bps) {
+        max_bps = diag_cap;
     }
     bool want_audio = tr_jv_bool(tr_jv_get(body, "audio"), false);
     bool show_cursor = tr_jv_bool(tr_jv_get(body, "showCursor"), false);

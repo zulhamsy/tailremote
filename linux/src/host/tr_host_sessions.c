@@ -1,5 +1,6 @@
 #include "tr_host_internal.h"
 #include "capture/tr_portal_session.h"
+#include "tr_diag.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,6 +267,13 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         uint32_t new_cap = 0;
         bool has_bitrate = tr_jv_bool(tr_jv_get(body, "updateBitrate"), false) &&
                            tr_host_parse_bitrate_limit(body, &new_cap);
+        if (has_bitrate) {
+            /* TEMPORARY diagnostic: the client's mid-session bitrate update
+               (e.g. Data Saver off -> maxBitrateMbps:null) would otherwise
+               raise the BWE max above the sweep clamp. */
+            uint32_t diag_cap = tr_diag_bitrate_clamp();
+            if (diag_cap > 0 && diag_cap < new_cap) new_cap = diag_cap;
+        }
 
         const tr_jv_t *sc = tr_jv_get(body, "showCursor");
         bool has_cursor = tr_jv_is_bool(sc);

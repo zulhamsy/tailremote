@@ -261,14 +261,19 @@ int tr_guard_evdev_hotplug_fd(const tr_guard_evdev_t *ev) {
 }
 
 void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev) {
-    if (ev == NULL || !ev->grabbed) return;
+    if (ev == NULL) return;
+
+    /* Always drain the hotplug source so a level-triggered readable fd clears;
+       only open/grab newly seen devices while a grab is being held. */
 
     /* Test seam: a fake surface may drive hotplug directly. */
     if (ev->ops->list_hotplug != NULL) {
         char paths[TR_GUARD_MAX_DEVICES][TR_GUARD_DEV_PATH_CAP];
         const int n = ev->ops->list_hotplug(paths, TR_GUARD_MAX_DEVICES);
-        for (int i = 0; i < n; i++) {
-            ev_try_grab_path(ev, paths[i]);
+        if (ev->grabbed) {
+            for (int i = 0; i < n; i++) {
+                ev_try_grab_path(ev, paths[i]);
+            }
         }
         return;
     }
@@ -279,7 +284,7 @@ void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev) {
     while ((device = udev_monitor_receive_device(ev->monitor)) != NULL) {
         const char *action = udev_device_get_action(device);
         const char *devnode = udev_device_get_devnode(device);
-        if (action != NULL && devnode != NULL && strcmp(action, "add") == 0) {
+        if (ev->grabbed && action != NULL && devnode != NULL && strcmp(action, "add") == 0) {
             /* Same handling as grab_all, so a refused hotplugged device is named
                in last_error rather than going unblocked unnoticed. */
             ev_try_grab_path(ev, devnode);

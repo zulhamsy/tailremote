@@ -99,13 +99,16 @@ static void fake_close_node(int fd) {
     g_close_n++;
 }
 
-/* Hotplug source: nodes that appeared since the last grab. */
+/* Hotplug source: nodes that appeared since the last drain. Consuming the list
+   clears it, mirroring how draining the real netlink socket clears its
+   readability. */
 static int fake_list_hotplug(char paths[][TR_GUARD_DEV_PATH_CAP], int cap) {
     int n = g_hotplug_n < cap ? g_hotplug_n : cap;
     for (int i = 0; i < n; i++) {
         strncpy(paths[i], g_hotplug_path[i], TR_GUARD_DEV_PATH_CAP - 1);
         paths[i][TR_GUARD_DEV_PATH_CAP - 1] = '\0';
     }
+    g_hotplug_n = 0;
     return n;
 }
 
@@ -270,6 +273,47 @@ static void test_grab_new_records_refusals(void) {
     tr_guard_evdev_free(ev);
 }
 
+static void test_grab_new_drains_while_released(void) {
+    /* Regression: the guard's serve loop polls the hotplug fd unconditionally,
+       so grab_new must drain it even while no grab is held — otherwise the
+       level-triggered netlink fd stays readable and the loop spins (~100% CPU).
+       Draining must NOT open or grab anything while released. */
+    fake_reset();
+    fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, false, 0);
+
+    tr_guard_evdev_t *ev = tr_guard_evdev_new(&k_fake_ops);
+    assert(ev != NULL);
+
+    /* A device is hotplugged while nothing is grabbed. It is not registered as
+       a node yet, so any attempt to open it would fail loudly if made. */
+    g_hotplug_path[0] = "/dev/input/event1";
+    g_hotplug_n = 1;
+
+    tr_guard_evdev_grab_new(ev);
+    assert(g_hotplug_n == 0);              /* source drained */
+    assert(g_open_n == 0);                 /* nothing opened while released */
+    assert(!tr_guard_evdev_grabbed(ev));   /* and nothing grabbed */
+
+    /* Now hold a grab. */
+    assert(tr_guard_evdev_grab_all(ev) == 1);
+    assert(tr_guard_evdev_grabbed(ev));
+
+    /* A new device appears and is registered; the held connection must pick it
+       up on the next hotplug drain. */
+    fake_node(1, "/dev/input/event1", "hotplug-kbd", 0x03, true, false, false, 0);
+    g_hotplug_path[0] = "/dev/input/event1";
+    g_hotplug_n = 1;
+
+    tr_guard_evdev_grab_new(ev);
+    assert(g_hotplug_n == 0);              /* source drained */
+    assert(g_open_by_node[1] == 1);        /* newly seen device opened... */
+    assert(tr_guard_evdev_grabbed(ev));    /* ...and the grab is still held */
+
+    tr_guard_evdev_ungrab(ev);
+    assert(!tr_guard_evdev_grabbed(ev));
+    tr_guard_evdev_free(ev);
+}
+
 static void test_ungrab(void) {
     fake_reset();
     fake_node(0, "/dev/input/event0", "kbd", 0x03, true, false, false, 0);
@@ -299,6 +343,7 @@ int main(void) {
     test_grab_partial();
     test_refusal_label_is_never_empty();
     test_grab_new_records_refusals();
+    test_grab_new_drains_while_released();
     test_ungrab();
 
     puts("test_guard_evdev: all passed");

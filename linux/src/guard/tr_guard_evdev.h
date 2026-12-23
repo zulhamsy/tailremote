@@ -72,7 +72,9 @@ bool tr_guard_evdev_grabbed(const tr_guard_evdev_t *ev);
 /* Non-blocking udev netlink monitor fd for the poll loop, or -1. */
 int tr_guard_evdev_hotplug_fd(const tr_guard_evdev_t *ev);
 
-/* Drain pending hotplug events and grab newly attached physical devices. */
+/* Drain pending hotplug events. The drain is unconditional (a level-triggered
+   hotplug fd must be cleared even while not grabbed); newly attached physical
+   devices are opened and grabbed only while a grab is held. */
 void tr_guard_evdev_grab_new(tr_guard_evdev_t *ev);
 
 /* Human-readable reason for the last partial/failed grab: the comma-separated

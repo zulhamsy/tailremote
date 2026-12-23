@@ -72,6 +72,42 @@ systemctl --user restart tailremote-host.service
 Set `"privacyHidePhysical": false` (or remove the key) and restart to turn it back
 off; the key being absent means `false`.
 
+### Screen message (`privacyText`)
+
+The cover is not blank: it draws a configurable message. Like the flag above, the
+text is set in the host's settings file (not the Hub UI) and applied on restart:
+
+```sh
+# ~/.config/tailremote/settings.json  (merge carefully — keep your other keys)
+{
+  "shareTab": "tailscale",
+  "privacyHidePhysical": true,
+  "privacyText": "Remote session active\n{client} · since {since}"
+}
+```
+
+The default is `Remote session active\n{client} · since {since}`. The message is
+templated from live session state at paint time, so `{now}` keeps ticking (the
+cover repaints about once a second while a session is live). Placeholders:
+
+- `{hostname}` — the host's name.
+- `{client}` — the peer name for the caller when known, else the caller IP.
+- `{origin}` — the caller address of the first session.
+- `{since}` — the first session's start as local `HH:MM`.
+- `{count}` — the number of live sessions.
+- `{now}` — the current local time, refreshed on every repaint.
+
+A `\n` in the value splits the message into lines (up to eight). Substituted
+values are drawn as literal text, never as Pango markup, and a hostile name
+(quotes, braces, newlines) is emitted verbatim without being re-scanned, so it
+cannot inject formatting or break the message; an unknown placeholder renders as
+nothing.
+
+`privacyText` is **Linux / Hyprland only** and, like `privacyHidePhysical`, is
+opt-in: it only appears while privacy is active. If the message cannot be drawn —
+Cairo/Pango unavailable, or a template that resolves to nothing — the cover still
+paints a solid opaque dark fill, never the live desktop.
+
 ### Blocking physical input (`tailremote-guard`)
 
 Covering the screen behind a headless output still leaves the physical keyboard

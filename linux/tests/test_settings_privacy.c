@@ -1,5 +1,6 @@
 /* linux/tests/test_settings_privacy.c */
 #include "tr_settings.h"
+#include "host/tr_lock.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -83,6 +84,68 @@ int main(void) {
     assert(tr_settings_save_privacy_text("Z"));
     assert(tr_settings_load_privacy_hide_physical() == true);
     assert(tr_settings_load_share_tab_is_direct() == true);
+
+    /* lockOnDisconnect / lockCommand: defaults, round-trip, preservation. */
+    char lmode[64];
+    char lcmd[TR_LOCK_CMD_MAX];
+
+    /* Absent keys load as "off" / "". */
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "off") == 0);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "") == 0);
+
+    /* Round-trip the mode. */
+    assert(tr_settings_save_lock_on_disconnect("restore"));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "restore") == 0);
+
+    /* Round-trip the command byte-for-byte (spaces, args, metacharacters). */
+    assert(tr_settings_save_lock_command("/usr/bin/foo --bar"));
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    /* Every sibling setter preserves both new keys... */
+    assert(tr_settings_save_privacy_hide_physical(false));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "restore") == 0);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    assert(tr_settings_save_privacy_text("W"));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "restore") == 0);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    assert(tr_settings_save_direct(&ds));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "restore") == 0);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    assert(tr_settings_save_share_tab_is_direct(false));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "restore") == 0);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    /* ...and the new-key setters preserve the existing siblings. */
+    assert(tr_settings_save_lock_on_disconnect("always"));
+    assert(tr_settings_load_privacy_hide_physical() == false);
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "W") == 0);
+    assert(tr_settings_load_share_tab_is_direct() == false);
+    assert(tr_settings_load_lock_command(lcmd, sizeof lcmd));
+    assert(strcmp(lcmd, "/usr/bin/foo --bar") == 0);
+
+    assert(tr_settings_save_lock_command("/bin/true"));
+    assert(tr_settings_load_lock_on_disconnect(lmode, sizeof lmode));
+    assert(strcmp(lmode, "always") == 0);
+    assert(tr_settings_load_privacy_hide_physical() == false);
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "W") == 0);
+    assert(tr_settings_load_share_tab_is_direct() == false);
 
     cleanup_config(dir);
     unsetenv("XDG_CONFIG_HOME");

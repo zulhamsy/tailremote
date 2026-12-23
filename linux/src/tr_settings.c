@@ -298,12 +298,26 @@ static const char *parse_privacy_text_from_doc(const tr_jv_t *root) {
     return text ? text : TR_PRIVACY_TEXT_DEFAULT;
 }
 
+/* Returns a pointer valid for as long as the doc is alive; never NULL. */
+static const char *parse_lock_on_disconnect_from_doc(const tr_jv_t *root) {
+    const char *mode = tr_jv_str(tr_jv_get(root, "lockOnDisconnect"), NULL);
+    return mode ? mode : "off";
+}
+
+/* Returns a pointer valid for as long as the doc is alive; never NULL. */
+static const char *parse_lock_command_from_doc(const tr_jv_t *root) {
+    const char *cmd = tr_jv_str(tr_jv_get(root, "lockCommand"), NULL);
+    return cmd ? cmd : "";
+}
+
 static bool write_settings_state_locked(const char *path,
                                         const tr_direct_settings_t *dn,
                                         bool write_direct,
                                         bool share_tab_direct,
                                         bool privacy_hide_physical,
-                                        const char *privacy_text) {
+                                        const char *privacy_text,
+                                        const char *lock_on_disconnect,
+                                        const char *lock_command) {
     tr_jb_t jb;
     tr_jb_init(&jb, 256);
     tr_jb_obj_begin(&jb);
@@ -318,6 +332,9 @@ static bool write_settings_state_locked(const char *path,
     tr_jb_kv_bool(&jb, "privacyHidePhysical", privacy_hide_physical);
     tr_jb_kv_str(&jb, "privacyText",
                  privacy_text && privacy_text[0] ? privacy_text : TR_PRIVACY_TEXT_DEFAULT);
+    tr_jb_kv_str(&jb, "lockOnDisconnect",
+                 lock_on_disconnect && lock_on_disconnect[0] ? lock_on_disconnect : "off");
+    tr_jb_kv_str(&jb, "lockCommand", lock_command ? lock_command : "");
     tr_jb_obj_end(&jb);
 
     size_t len = 0;
@@ -352,8 +369,11 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     bool share_tab_direct = parse_share_tab_from_doc(root);
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
     bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct,
-                                          privacy_hide_physical, privacy_text);
+                                          privacy_hide_physical, privacy_text,
+                                          lock_on_disconnect, lock_command);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -486,8 +506,11 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct) {
     parse_direct_from_doc(root, &dn);
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct,
-                                          privacy_hide_physical, privacy_text);
+                                          privacy_hide_physical, privacy_text,
+                                          lock_on_disconnect, lock_command);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -510,8 +533,10 @@ bool tr_settings_save_privacy_hide_physical(bool on) {
     parse_direct_from_doc(root, &dn);
     bool share_tab_direct = parse_share_tab_from_doc(root);
     const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct, on,
-                                          privacy_text);
+                                          privacy_text, lock_on_disconnect, lock_command);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -538,8 +563,73 @@ bool tr_settings_save_privacy_text(const char *text) {
     parse_direct_from_doc(root, &dn);
     bool share_tab_direct = parse_share_tab_from_doc(root);
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
-                                          privacy_hide_physical, text);
+                                          privacy_hide_physical, text,
+                                          lock_on_disconnect, lock_command);
+    tr_json_free(root);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_load_lock_on_disconnect(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    tr_jv_t *root = read_settings_doc();
+    const char *mode = parse_lock_on_disconnect_from_doc(root);
+    snprintf(out, cap, "%s", mode);
+    tr_json_free(root);
+    return true;
+}
+
+bool tr_settings_save_lock_on_disconnect(const char *mode) {
+    if (!mode) return false;
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_direct_settings_t dn;
+    parse_direct_from_doc(root, &dn);
+    bool share_tab_direct = parse_share_tab_from_doc(root);
+    bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
+    const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
+                                          privacy_hide_physical, privacy_text,
+                                          mode, lock_command);
+    tr_json_free(root);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_load_lock_command(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    tr_jv_t *root = read_settings_doc();
+    const char *cmd = parse_lock_command_from_doc(root);
+    snprintf(out, cap, "%s", cmd);
+    tr_json_free(root);
+    return true;
+}
+
+bool tr_settings_save_lock_command(const char *cmd) {
+    if (!cmd) return false;
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_direct_settings_t dn;
+    parse_direct_from_doc(root, &dn);
+    bool share_tab_direct = parse_share_tab_from_doc(root);
+    bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
+    const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
+                                          privacy_hide_physical, privacy_text,
+                                          lock_on_disconnect, cmd);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;

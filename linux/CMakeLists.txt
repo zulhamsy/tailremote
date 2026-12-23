@@ -136,6 +136,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host.c
   src/host/tr_privacy.c
   src/host/tr_privacy_text.c
+  src/host/tr_lock_pure.c
   src/host/tr_privacy_hypr.c
   src/host/tr_input_guard.c
   src/host/tr_host_http.c
@@ -422,6 +423,21 @@ if(BUILD_TESTING)
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   add_test(NAME test_privacy_text COMMAND test_privacy_text)
+
+  add_executable(test_lock
+    tests/test_lock.c
+    src/host/tr_lock_pure.c
+  )
+  target_include_directories(test_lock PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_lock PRIVATE _GNU_SOURCE)
+  target_compile_options(test_lock PRIVATE
+    -Wall -Wextra -Werror -UNDEBUG
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_lock COMMAND test_lock)
 
   add_executable(test_privacy
     tests/test_privacy.c

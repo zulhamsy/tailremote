@@ -52,6 +52,11 @@ bool tr_settings_save_privacy_hide_physical(bool on);
 bool tr_settings_load_privacy_text(char *out, size_t cap);
 bool tr_settings_save_privacy_text(const char *text);
 
+bool tr_settings_load_lock_on_disconnect(char *out, size_t cap);
+bool tr_settings_save_lock_on_disconnect(const char *mode);
+bool tr_settings_load_lock_command(char *out, size_t cap);
+bool tr_settings_save_lock_command(const char *cmd);
+
 #ifdef __cplusplus
 }
 #endif

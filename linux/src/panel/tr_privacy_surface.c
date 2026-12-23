@@ -452,22 +452,35 @@ static void *ps_loop(void *arg) {
             break;
         }
 
+        /* Events (a wl_buffer.release, layer configure/closed, …) are dispatched
+           so buffers return to the pool and a reconfigure is absorbed — but they
+           must NOT trigger a repaint: a commit released the buffer that was on
+           screen, whose release would wake poll again, so repainting on every
+           event would self-sustain a full-screen redraw at compositor frame
+           rate. Only the poll timeout and an explicit wake byte repaint. */
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
             if (wl_display_read_events(dpy) < 0) break;
-            if (wl_display_dispatch_pending(dpy) < 0) break;
         } else {
             wl_display_cancel_read(dpy);
         }
+        if (wl_display_dispatch_pending(dpy) < 0) break;
 
+        /* Connection gone: do not spin on a permanently readable fd. */
+        if (pr > 0 && (pfds[0].revents & (POLLHUP | POLLERR))) break;
+
+        bool tick = (pr == 0);
         if (pr > 0 && (pfds[1].revents & POLLIN)) {
             char buf[64];
             while (read(rd, buf, sizeof buf) > 0) { }
+            tick = true;
         }
 
-        /* Re-render for the live clock / a pending message change. */
-        pthread_mutex_lock(&g_ps_mu);
-        (void)ps_render_tick();
-        pthread_mutex_unlock(&g_ps_mu);
+        if (tick) {
+            /* Re-render for the live {now} clock / a pending message change. */
+            pthread_mutex_lock(&g_ps_mu);
+            (void)ps_render_tick();
+            pthread_mutex_unlock(&g_ps_mu);
+        }
     }
 
 out:

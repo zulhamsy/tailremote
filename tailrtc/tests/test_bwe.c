@@ -1217,7 +1217,9 @@ static void test_wan_app_limited_burst_and_lan_ramp(void)
 
 /* Build a TWCC feedback packet with per-packet received/lost flags.
  * lost[i] != 0 marks packet i as not received (status 0); recv_us[i] supplies the
- * arrival time for received packets (small deltas, clamped at 255 = 63.75 ms). */
+ * arrival time for received packets (small deltas, clamped at 255 = 63.75 ms).
+ * Spec-conformant layout: every status chunk is emitted first, then all delta
+ * bytes in packet order. */
 static size_t build_twcc_lossy(uint8_t *buf,
                                uint16_t base_seq,
                                uint16_t count,
@@ -1227,7 +1229,7 @@ static size_t build_twcc_lossy(uint8_t *buf,
                                const int64_t *recv_us)
 {
     size_t pos = build_twcc_header(buf, base_seq, count, ref_time_64ms, fb_cnt);
-    int64_t prev_r = (int64_t)ref_time_64ms * 64000LL;
+    uint8_t syms[256];
     uint16_t i = 0;
     while (i < count) {
         if (lost[i]) {
@@ -1235,20 +1237,25 @@ static size_t build_twcc_lossy(uint8_t *buf,
             while ((uint16_t)(i + run) < count && lost[i + run]) run++;
             wr_be16(buf + pos, (uint16_t)(run & 0x1FFFu)); /* RL chunk, sym=0 (not received) */
             pos += 2;
+            for (uint16_t k = 0; k < run; k++) syms[i + k] = 0u;
             i = (uint16_t)(i + run);
         } else {
             uint16_t run = 1u;
             while ((uint16_t)(i + run) < count && !lost[i + run]) run++;
             wr_be16(buf + pos, (uint16_t)((1u << 13) | (run & 0x1FFFu))); /* RL chunk, sym=1 (small delta) */
             pos += 2;
-            for (uint16_t k = 0; k < run; k++) {
-                int64_t d = (recv_us[i + k] - prev_r) / 250LL;
-                if (d < 0) d = 0;
-                if (d > 255) d = 255;
-                buf[pos++] = (uint8_t)d;
-                prev_r += d * 250LL;
-            }
+            for (uint16_t k = 0; k < run; k++) syms[i + k] = 1u;
             i = (uint16_t)(i + run);
+        }
+    }
+    int64_t prev_r = (int64_t)ref_time_64ms * 64000LL;
+    for (uint16_t k = 0; k < count; k++) {
+        if (syms[k] == 1u) {
+            int64_t d = (recv_us[k] - prev_r) / 250LL;
+            if (d < 0) d = 0;
+            if (d > 255) d = 255;
+            buf[pos++] = (uint8_t)d;
+            prev_r += d * 250LL;
         }
     }
     return finalize_twcc(buf, pos);
@@ -1335,6 +1342,287 @@ static void test_loss_hysteresis_no_snap_and_clean_recovery(void)
     CHECK(bwe.loss_target_bps >= 22500000u);
 }
 
+/* Drive one 10 Mbps lossy feedback window: `count` x 1250 B packets at 1 ms
+ * spacing, with `lost[i] != 0` marking packet i not received. Feedback is delivered
+ * `now_advance_us` after the window starts. */
+static void feed_lossy_10mbps_window(tailrtc_bwe_t *bwe, uint16_t *seq, int64_t *send_us,
+                                     uint8_t *fb_cnt, uint16_t count,
+                                     const uint8_t *lost, int64_t now_advance_us)
+{
+    int64_t recv_us[256];
+    uint16_t base = *seq;
+    int64_t recv0 = *send_us + 20000LL;
+    uint32_t ref_64ms = (uint32_t)(recv0 / 64000LL);
+    for (uint16_t i = 0; i < count; i++) {
+        int64_t pkt_send = *send_us + (int64_t)i * 1000LL;
+        tailrtc_bwe_on_packet_sent(bwe, (*seq)++, pkt_send, 1250u, 0);
+        recv_us[i] = pkt_send + 20000LL;
+    }
+    uint8_t pkt[1024];
+    size_t plen = build_twcc_lossy(pkt, base, count, ref_64ms, (*fb_cnt)++, lost, recv_us);
+    uint32_t out_bps = 0;
+    CHECK(tailrtc_bwe_on_twcc_feedback(bwe, pkt, plen, *send_us + now_advance_us, &out_bps) >= 0);
+    *send_us += now_advance_us;
+}
+
+static void test_loss_responsive_moderate_loss_and_sparse_guard(void)
+{
+    /* Part A: a sparse 2/15 window plus 100 windows (~10 s) of deterministic 1.5%
+     * random drops must not cause repeated false cuts. */
+    {
+        tailrtc_bwe_t bwe;
+        tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+        uint16_t seq = 1u;
+        int64_t send_us = 1000000LL;
+        uint8_t fb_cnt = 0;
+
+        uint8_t lost15[15];
+        memset(lost15, 0, sizeof(lost15));
+        lost15[4] = 1u;
+        lost15[9] = 1u;
+        feed_lossy_10mbps_window(&bwe, &seq, &send_us, &fb_cnt, 15u, lost15, 100000LL);
+        CHECK(bwe.loss_target_bps == 25000000u);
+
+        uint32_t rng = 0x12345678u;
+        uint32_t cuts = 0u;
+        uint32_t prev = bwe.loss_target_bps;
+        for (int w = 0; w < 100; w++) {
+            uint8_t lost[100];
+            for (int i = 0; i < 100; i++) {
+                rng = rng * 1103515245u + 12345u;
+                lost[i] = (uint8_t)(((rng >> 16) % 1000u) < 15u);
+            }
+            feed_lossy_10mbps_window(&bwe, &seq, &send_us, &fb_cnt, 100u, lost, 100000LL);
+            if (bwe.loss_target_bps < prev) cuts++;
+            prev = bwe.loss_target_bps;
+        }
+        CHECK(cuts <= 2u);
+        CHECK(bwe.loss_target_bps >= 20000000u);
+    }
+
+    /* Part B: sustained 5% loss across consecutive windows must cut loss_target_bps. */
+    {
+        tailrtc_bwe_t bwe;
+        tailrtc_bwe_init(&bwe, 300000u, 25000000u);
+        uint16_t seq = 1u;
+        int64_t send_us = 1000000LL;
+        uint8_t fb_cnt = 0;
+
+        for (int round = 0; round < 15; round++) {
+            feed_clean_10mbps_batch(&bwe, &seq, &send_us, &fb_cnt);
+        }
+        uint32_t before = bwe.loss_target_bps;
+
+        for (int w = 0; w < 6; w++) {
+            uint8_t lost[100];
+            for (int i = 0; i < 100; i++) lost[i] = (uint8_t)((i % 20) == 0); /* 5% */
+            feed_lossy_10mbps_window(&bwe, &seq, &send_us, &fb_cnt, 100u, lost, 250000LL);
+        }
+        CHECK(bwe.loss_target_bps <= (uint32_t)(0.90 * (double)before));
+    }
+}
+
+typedef struct {
+    uint32_t min_target;
+    uint32_t max_target;
+    uint32_t sent_pkts;
+    uint32_t lost_pkts;
+    double post_loss;
+} shallow_fifo_res_t;
+
+/* Simulate 16 s at 60 fps of an 8 Mbps shallow-buffer FIFO (10 ms buffer, flat 3 ms
+ * one-way delay, 4 ms intra-frame burst pacing) driven by a 2.5 s motion (18 Mbps) /
+ * 1.5 s static (1.5 Mbps) cycle. */
+static void run_shallow_fifo_cycle_sim(shallow_fifo_res_t *out)
+{
+    const double cap_bps = 8.0e6;
+    const int64_t qmax_us = 10000LL;
+    const int64_t one_way_us = 3000LL;
+    const int64_t frame_us = 16667LL;
+    const int total_frames = 16 * 60;
+    const int measure_start_frame = 4 * 60;
+
+    tailrtc_bwe_t bwe;
+    tailrtc_bwe_init(&bwe, 300000u, 50000000u);
+    uint32_t init_bps = 0;
+    tailrtc_bwe_on_initial_rtt(&bwe, 6.0, &init_bps);
+    tailrtc_bwe_on_rtt(&bwe, 6.0, 1000000LL);
+
+    typedef struct { uint16_t seq; int64_t recv_us; uint8_t valid; } rx_slot_t;
+    typedef struct { int64_t deliver_us; size_t len; uint8_t buf[2048]; } fb_item_t;
+    static rx_slot_t rx_ring[4096];
+    static fb_item_t fb_q[64];
+    memset(rx_ring, 0, sizeof(rx_ring));
+    memset(fb_q, 0, sizeof(fb_q));
+
+    int fb_head = 0, fb_tail = 0;
+    int64_t now_us = 1000000LL;
+    int64_t queue_drain_us = now_us;
+    int64_t last_fb_us = now_us;
+    uint16_t next_seq = 1u;
+    uint16_t next_fb_seq = 1u;
+    uint16_t highest_rx_seq = 0u;
+    int has_rx = 0;
+    uint8_t fb_cnt = 0u;
+    double byte_credit = 0.0;
+
+    memset(out, 0, sizeof(*out));
+    out->min_target = 0xFFFFFFFFu;
+
+    for (int f = 0; f < total_frames; f++) {
+        now_us += frame_us;
+
+        while (fb_head != fb_tail && fb_q[fb_head].deliver_us <= now_us) {
+            uint32_t new_bps = 0;
+            CHECK(tailrtc_bwe_on_twcc_feedback(&bwe, fb_q[fb_head].buf, fb_q[fb_head].len,
+                                               fb_q[fb_head].deliver_us, &new_bps) >= 0);
+            fb_head = (fb_head + 1) & 63;
+        }
+
+        int in_frame = f % 240; /* 4 s cycle */
+        double demand = (in_frame < 150) ? 18.0e6 : 1.5e6; /* 2.5 s motion / 1.5 s pause */
+        double send_bps = (demand < (double)bwe.target_bps) ? demand : (double)bwe.target_bps;
+        byte_credit += send_bps * ((double)frame_us / 1e6) / 8.0;
+        uint32_t frame_bytes = (uint32_t)byte_credit;
+        byte_credit -= (double)frame_bytes;
+
+        int measuring = (f >= measure_start_frame);
+        uint32_t npkts = (frame_bytes + 1199u) / 1200u;
+        for (uint32_t k = 0; k < npkts; k++) {
+            uint16_t sz = (frame_bytes > 1200u) ? 1200u : (uint16_t)frame_bytes;
+            frame_bytes -= sz;
+            int64_t send_us = now_us + (npkts > 1u ? (int64_t)k * 4000LL / (int64_t)npkts : 0LL);
+            uint16_t seq = next_seq++;
+            tailrtc_bwe_on_packet_sent(&bwe, seq, send_us, sz, 0);
+            if (measuring) out->sent_pkts++;
+
+            if (queue_drain_us < send_us) queue_drain_us = send_us;
+            int64_t q_wait_us = queue_drain_us - send_us;
+            int64_t ser_us = (int64_t)(((double)sz * 8.0 * 1e6) / cap_bps);
+            if (ser_us < 1LL) ser_us = 1LL;
+            if ((double)(q_wait_us + ser_us) > (double)qmax_us) {
+                rx_ring[seq & 4095u].valid = 0;
+                if (measuring) out->lost_pkts++;
+                continue;
+            }
+            queue_drain_us += ser_us;
+            int64_t recv_us = queue_drain_us + one_way_us;
+            rx_ring[seq & 4095u].seq = seq;
+            rx_ring[seq & 4095u].recv_us = recv_us;
+            rx_ring[seq & 4095u].valid = 1;
+            if (!has_rx || (int16_t)(seq - highest_rx_seq) > 0) {
+                has_rx = 1;
+                highest_rx_seq = seq;
+            }
+        }
+
+        if (measuring) {
+            if (bwe.target_bps < out->min_target) out->min_target = bwe.target_bps;
+            if (bwe.target_bps > out->max_target) out->max_target = bwe.target_bps;
+        }
+
+        if (has_rx && (now_us - last_fb_us) >= 50000LL) {
+            uint16_t end_seq = next_fb_seq;
+            uint16_t count = 0u;
+            uint16_t span = (uint16_t)(highest_rx_seq - next_fb_seq + 1u);
+            if (span > 256u) span = 256u;
+            int64_t first_recv_us = 0;
+            int found_any = 0;
+            for (uint16_t i = 0; i < span; i++) {
+                uint16_t s = (uint16_t)(next_fb_seq + i);
+                rx_slot_t *sl = &rx_ring[s & 4095u];
+                if (sl->valid && sl->seq == s && sl->recv_us <= now_us) {
+                    if (!found_any) {
+                        first_recv_us = sl->recv_us;
+                        found_any = 1;
+                    }
+                    count = (uint16_t)(i + 1u);
+                    end_seq = (uint16_t)(s + 1u);
+                }
+            }
+            if (found_any && count > 0u) {
+                int next_tail = (fb_tail + 1) & 63;
+                if (next_tail != fb_head) {
+                    uint8_t *buf = fb_q[fb_tail].buf;
+                    size_t pos = 0;
+                    uint32_t ref_64ms = (uint32_t)(first_recv_us / 64000LL);
+                    buf[pos++] = 0x8Fu;
+                    buf[pos++] = 205u;
+                    pos += 2;
+                    wr_be32(buf + pos, 0x11111111u); pos += 4;
+                    wr_be32(buf + pos, 0x22222222u); pos += 4;
+                    wr_be16(buf + pos, next_fb_seq); pos += 2;
+                    wr_be16(buf + pos, count);       pos += 2;
+                    buf[pos++] = (uint8_t)((ref_64ms >> 16) & 0xFFu);
+                    buf[pos++] = (uint8_t)((ref_64ms >> 8) & 0xFFu);
+                    buf[pos++] = (uint8_t)(ref_64ms & 0xFFu);
+                    buf[pos++] = fb_cnt++;
+
+                    uint8_t syms[256];
+                    int16_t deltas[256];
+                    int64_t prev_r = (int64_t)ref_64ms * 64000LL;
+                    for (uint16_t i = 0; i < count; i++) {
+                        uint16_t s = (uint16_t)(next_fb_seq + i);
+                        rx_slot_t *sl = &rx_ring[s & 4095u];
+                        if (!sl->valid || sl->seq != s || sl->recv_us > now_us) {
+                            syms[i] = 0u;
+                            deltas[i] = 0;
+                        } else {
+                            int64_t d = (sl->recv_us - prev_r) / 250LL;
+                            if (d >= 0 && d <= 255) {
+                                syms[i] = 1u;
+                                deltas[i] = (int16_t)d;
+                                prev_r += d * 250LL;
+                            } else {
+                                if (d < -32768) d = -32768;
+                                if (d > 32767) d = 32767;
+                                syms[i] = 2u;
+                                deltas[i] = (int16_t)d;
+                                prev_r += d * 250LL;
+                            }
+                        }
+                    }
+                    for (uint16_t i = 0; i < count; i += 7u) {
+                        uint16_t chunk = 0xC000u;
+                        for (uint16_t j = 0; j < 7u && (i + j) < count; j++) {
+                            chunk |= (uint16_t)((syms[i + j] & 3u) << (12u - 2u * j));
+                        }
+                        wr_be16(buf + pos, chunk); pos += 2;
+                    }
+                    for (uint16_t i = 0; i < count; i++) {
+                        if (syms[i] == 1u) {
+                            buf[pos++] = (uint8_t)deltas[i];
+                        } else if (syms[i] == 2u) {
+                            wr_be16(buf + pos, (uint16_t)deltas[i]); pos += 2;
+                        }
+                    }
+                    while ((pos & 3u) != 0u) buf[pos++] = 0u;
+                    wr_be16(buf + 2, (uint16_t)((pos / 4u) - 1u));
+                    fb_q[fb_tail].len = pos;
+                    fb_q[fb_tail].deliver_us = now_us + one_way_us;
+                    fb_tail = next_tail;
+                }
+                next_fb_seq = end_seq;
+                last_fb_us = now_us;
+            }
+        }
+    }
+
+    if (out->sent_pkts > 0u) {
+        out->post_loss = (double)out->lost_pkts / (double)out->sent_pkts;
+    }
+}
+
+static void test_loss_based_bottleneck_low_delay(void)
+{
+    shallow_fifo_res_t res;
+    run_shallow_fifo_cycle_sim(&res);
+
+    CHECK(res.max_target <= 10500000u);
+    CHECK(res.min_target >= 4000000u);
+    CHECK(res.post_loss < 0.05);
+}
+
 int main(void)
 {
     test_twcc_malformed_and_truncated();
@@ -1352,6 +1640,8 @@ int main(void)
     test_initial_rtt_bwe_start();
     test_wan_app_limited_burst_and_lan_ramp();
     test_loss_hysteresis_no_snap_and_clean_recovery();
+    test_loss_responsive_moderate_loss_and_sparse_guard();
+    test_loss_based_bottleneck_low_delay();
     printf("test_bwe: PASS\n");
     return 0;
 }

@@ -20,6 +20,7 @@
 #define BWE_SENT_BUCKET_US     20000LL
 #define BWE_OWD_WIN_US         10000000LL
 #define BWE_LOSS_HOLD_US       1500000LL
+#define BWE_LOSS_REACT_THRESH  0.04
 
 static uint32_t clamp_u32(double v, uint32_t lo, uint32_t hi)
 {
@@ -94,7 +95,7 @@ int tailrtc_bwe_on_initial_rtt(tailrtc_bwe_t *bwe, double rtt_ms, uint32_t *out_
     if (bwe->had_overuse || bwe->num_deltas != 0) return 0;
     double start_bps;
     if (rtt_ms < 15.0) {
-        start_bps = (bwe->max_bps >= 30000000u) ? 18000000.0 : 12000000.0;
+        start_bps = 12000000.0;
     } else {
         start_bps = 10000000.0;
     }
@@ -649,21 +650,37 @@ static void loss_controller_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t 
 
     if (total > 0u) {
         double loss_rate = (double)bwe->loss_win_lost / (double)total;
-        int sparse_sample = (total < 15u || bwe->loss_win_lost < 3u);
+        int sparse_sample = (total < 20u || bwe->loss_win_lost < 3u);
         int is_idle_alr = bwe_is_idle_alr(bwe);
         if (!sparse_sample || loss_rate < 0.02) {
             bwe->last_loss_rate = loss_rate;
         }
-        if (loss_rate > 0.10 && !sparse_sample && !is_idle_alr) {
+        int mod_hit = (!sparse_sample && loss_rate >= BWE_LOSS_REACT_THRESH &&
+                       loss_rate < 0.08 && bwe->loss_win_lost >= 4u);
+        if (mod_hit) {
+            if (bwe->loss_mod_streak < 255u) bwe->loss_mod_streak++;
+        } else {
+            bwe->loss_mod_streak = 0;
+        }
+        int loss_trigger = !sparse_sample && !is_idle_alr &&
+                           (loss_rate >= 0.08 ||
+                            (mod_hit && bwe->loss_mod_streak >= 2u));
+        if (loss_trigger) {
             int64_t since_any_dec = (bwe->last_decrease_us > 0) ? (now_us - bwe->last_decrease_us) : 1000000LL;
             if ((bwe->last_loss_decrease_us == 0 || (now_us - bwe->last_loss_decrease_us) >= 350000LL) &&
                 since_any_dec >= 250000LL) {
-                double factor = 1.0 - 0.5 * loss_rate;
-                if (factor < 0.72) factor = 0.72;
-                double base = (bwe->qdelay_ms > 100.0 && bwe->acked_bps > 0.0 &&
-                               bwe->acked_bps < (double)bwe->target_bps)
+                /* Two tiers: sustained moderate loss cuts firmly (0.85), while heavy
+                 * loss cuts less per window so loss_target_bps cannot collapse to
+                 * min_bps and miss the INV1 recovery deadline. */
+                double factor = (loss_rate < 0.08) ? 0.85 : (0.94 - 0.50 * loss_rate);
+                if (factor < 0.75) factor = 0.75;
+                if (factor > 0.88) factor = 0.88;
+                double target_now = (double)bwe->target_bps;
+                double base = (bwe->acked_bps > 0.0 && bwe->acked_bps < target_now &&
+                               (bwe->qdelay_ms > 100.0 ||
+                                (bwe->sent_bps >= 0.65 * target_now && loss_rate >= 0.08)))
                     ? bwe->acked_bps
-                    : (double)bwe->target_bps;
+                    : target_now;
                 bwe->loss_target_bps = clamp_u32(base * factor, bwe->min_bps, bwe->max_bps);
                 if (bwe->loss_target_bps < bwe->delay_target_bps) {
                     bwe->delay_target_bps = bwe->loss_target_bps;
@@ -674,9 +691,10 @@ static void loss_controller_update(tailrtc_bwe_t *bwe, int64_t now_us, uint32_t 
                 bwe->last_loss_decrease_us = now_us;
                 bwe->loss_clean_since_us = 0;
                 bwe->last_loss_recover_us = 0;
+                bwe->loss_mod_streak = 0;
             }
-        } else if (loss_rate >= 0.04 && !sparse_sample) {
-            /* Sustained moderate-or-worse loss: wipe the clean streak. */
+        } else if (loss_rate >= BWE_LOSS_REACT_THRESH && !sparse_sample) {
+            /* Sustained moderate-or-worse loss without a confirmed cut: wipe the clean streak. */
             bwe->loss_clean_since_us = 0;
             bwe->last_loss_recover_us = 0;
         } else if (loss_rate < 0.025 && bwe->loss_target_bps < bwe->max_bps) {

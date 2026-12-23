@@ -92,7 +92,9 @@ Host-side `/api/status` counters confirm this is **BWE rate-controller overshoot
 - Use two-tier confirmation so 1.5% random mild loss (`P(>=4/100) = 6.4%` per window, `P(2 consecutive) ≈ 0.4%`) does not cause repeated false cuts:
   - **Moderate tier (`BWE_LOSS_REACT_THRESH = 0.04 <= loss_rate < 0.08`):** when `!sparse_sample && bwe->loss_win_lost >= 4u`, increment `loss_mod_streak`; cut only when `loss_mod_streak >= 2u` (two consecutive windows >= 4%). Reset `loss_mod_streak = 0u` when `loss_rate < 0.04` or sparse.
   - **Immediate tier (`loss_rate >= 0.08`):** cut immediately when `!sparse_sample` and reset `loss_mod_streak = 0u`.
-- Cut formula (`bwe.c:659-660`): `factor = clamp(0.90 - 0.75 * loss_rate, 0.65, 0.88)` (13% cut at 4%, 19% at 12%, 25% at 20%, 35% cap >=33%).
+- Cut formula (`bwe.c:659-660`): split the two tiers so sustained moderate loss reacts firmly while heavy bufferbloat loss (16–28% in `test_bwe_chaos` `BUFFERBLOAT_LOSS`) does not collapse `loss_target_bps` down to `min_bps` and miss the 9 s `INV1_NO_STARVATION_UTIL` recovery deadline (seed 191):
+  - **Moderate tier (`0.04 <= loss_rate < 0.08`, confirmed):** `factor = 0.85` (15% cut).
+  - **Immediate tier (`loss_rate >= 0.08`):** `factor = clamp(0.94 - 0.50 * loss_rate, 0.75, 0.88)` (12% cut at 8–12% loss, 19% at 25%, capped at 25% cut >= 38%).
 - `base` (`bwe.c:661-665`): use `bwe->acked_bps` when `bwe->acked_bps > 0.0 && bwe->acked_bps < (double)bwe->target_bps` and either `bwe->qdelay_ms > 100.0` or non-app-limited heavy loss (`bwe->sent_bps >= 0.65 * (double)bwe->target_bps && loss_rate >= 0.08`); otherwise use `(double)bwe->target_bps`.
 
 ### 3. (C, guard) Goodput decay, 3-second goodput bound, and LAN initial RTT (`tailrtc_bwe.h`, `bwe.c:94-98, 389-400, 565-629`)
@@ -119,7 +121,7 @@ Host-side `/api/status` counters confirm this is **BWE rate-controller overshoot
 1. **Automated Unit & Simulation Tests (`tailrtc/tests/test_bwe.c` & `test_bwe_chaos.c`):**
    - `test_loss_hysteresis_no_snap_and_clean_recovery`: verifies no snap to `max_bps` on `< 2%` windows during the 1.5 s hold, then smooth monotonic recovery on 10 Mbps clean traffic back to `>= 0.90 * max_bps`.
    - `test_loss_responsive_moderate_loss_and_sparse_guard`: verifies sparse drops + 100 windows of stochastic 1.5% mild loss cause `<= 2` cuts (`loss_target_bps >= 20 Mbps`), while consecutive 5% loss windows cut cleanly (`<= 0.90 * before`).
-   - `test_loss_based_bottleneck_low_delay`: simulates a 60 fps stream (`max_bps = 50M`, `on_initial_rtt(6 ms)`) over an 8 Mbps shallow-buffer FIFO (10 ms buffer, flat 6 ms RTT, 2.5 s motion / 1.5 s pause); asserts `target_bps` stays in `[4.0, 10.5] Mbps` after settle with packet loss `< 5%` (vs unfixed `10.56%`).
+   - `test_loss_based_bottleneck_low_delay`: simulates a 60 fps stream (`max_bps = 50M`, `on_initial_rtt(6 ms)`, `4 ms` intra-frame packet burst pacing matching `run_two_phase_link_sim`) over an 8 Mbps shallow-buffer FIFO (10 ms buffer, flat 6 ms RTT, 2.5 s motion / 1.5 s pause); asserts `target_bps` stays in `[4.0, 10.5] Mbps` after settle with packet loss `< 5%` (replaces pre-Task-2 `7.25%` loss with `~4.12%`).
    - `test_idle_goodput_cap_prevents_unacked_ramp`: verifies static 1.2 Mbps traffic with periodic 200 ms 6 Mbps bursts stays `<= 10.5 Mbps` (unfixed ramps past `10.5 Mbps`), and 3.25 s of zero-ack feedback decays `acked_bps` and `goodput_bps` to `0.0` while freezing upward target growth.
    - `test_bwe_chaos.c` `NET_LOSS_SHALLOW_BOTTLENECK`: adds a shallow-buffer excess-rate-drop regime (`6–10 Mbps`, flat 2–6 ms OWD) to the 200-seed chaos suite across 30/60/120 fps, asserting `0.80 * vbr_fill * target_bps <= 1.25 * cap_bps` after 4.5 s active and preserving `INV1`–`INV3`.
    - Run all 9 `tailrtc` tests in Release and Debug+ASan+UBSan, plus `cmake --build linux/build --target tailremote` and `ctest --test-dir linux/build -E test_mdns --output-on-failure`.

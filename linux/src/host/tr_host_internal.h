@@ -115,6 +115,11 @@ struct tr_host {
     tr_omarchy_theme_t omarchy;
     tr_sleep_inhibit_t sleep_inhibit;
     tr_lock_mode_t lock_mode;   /* loaded once at create; immutable after */
+    /* Request the lock tick to swallow its next zero-gap. Set by control-plane
+       detach paths (token rotation in tr_host_http.c) whose momentary empty
+       session table must not be read as a "last session left" transition.
+       Written off the reaper thread, so an atomic. */
+    atomic_bool lock_suppress;
     /* The fields below are touched only by the reaper thread. */
     tr_lock_state_t lock_state;
     tr_privacy_t privacy;
@@ -174,6 +179,10 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);
 void tr_host_reap_stale_sessions(tr_host_t *host);
+/* Ask the lock tick to swallow its next zero-gap (token rotation and similar
+   control-plane churn). Set off the reaper thread; consumed atomically by
+   tr_host_lock_tick. */
+void tr_host_lock_suppress(tr_host_t *host);
 /* Reaper-thread only: advance the lock-on-disconnect state machine one tick.
    Runs only on the reap path, so a stop/restart/upgrade never locks. */
 void tr_host_lock_tick(tr_host_t *host);

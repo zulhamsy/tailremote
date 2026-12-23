@@ -110,10 +110,12 @@ paints a solid opaque dark fill, never the live desktop.
 
 ### Locking the host on disconnect (`lockOnDisconnect`)
 
-A locked host is not a dead host: the remote client can still connect to it and
-type the password at the streamed lock screen to unlock it, exactly as at the
-keyboard. This setting controls whether the host **re-locks itself** when the last
-remote session ends, so the machine is not left unlocked after a remote session.
+A locked host is not a dead host: the remote client is **expected** to still
+connect to it and type the password at the streamed lock screen to unlock it,
+exactly as at the keyboard (this remote-unlock flow is documented but **pending
+manual verification** — see the Workflow note below). This setting controls
+whether the host **re-locks itself** when the last remote session ends, so the
+machine is not left unlocked after a remote session.
 
 Opt-in, **off by default**, and **Linux / Hyprland only**. Like the flags above it
 is not in the Hub UI; set it in the host's settings file and restart the service:
@@ -137,9 +139,10 @@ absent, means `off`):
   a host that was locked (say, after the screen went idle) is put back to locked.
 - **`always`** — lock whenever the last remote session ends.
 
-The lock fires on a debounced "last session closed" transition (about 1.5 s), so a
-quick reconnect cancels it. It never fires on host stop, restart, or upgrade, and
-never when one session simply replaces another.
+The lock fires on a debounced "last session closed" transition (about 1–2
+seconds, checked on the host's reaper cadence, so a fire can lag a few seconds),
+so a quick reconnect cancels it. It never fires on host stop, restart, or
+upgrade, and never when one session simply replaces another.
 
 Which locker is used is autodetected, in order: `omarchy system lock` →
 `loginctl lock-session` → `hyprlock` → `swaylock`. Override it with `lockCommand`,
@@ -151,9 +154,11 @@ metacharacters are preserved):
 { "lockOnDisconnect": "always", "lockCommand": "hyprlock --immediate" }
 ```
 
-**Workflow.** Connect while the host is locked: the client sees the lock screen
-and types the password into it to unlock, then works normally. On disconnect the
-host re-locks according to the mode. The remote input path uses virtual devices
+**Workflow.** Connect while the host is locked: the client shows the lock screen
+and you type the password into it to unlock, then work normally. On disconnect the
+host re-locks according to the mode. **This remote-unlock flow is expected but not
+yet verified by hand** — it is the one item the design calls out as needing a
+manual confirmation on real hardware. The remote input path uses virtual devices
 and is never grabbed, so the remote side always has a way back in.
 
 #### Limitations

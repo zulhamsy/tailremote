@@ -81,10 +81,10 @@ tr_lock_action_t tr_lock_step(tr_lock_state_t *st, tr_lock_mode_t mode,
         st->was_any = false;
         st->pending = true;
         st->pending_ms = now_ms;
-    } else if (st->pending && any_connected) {      /* reconnected inside the window */
-        st->pending = false;
-        st->was_any = true;
     }
+    /* A reconnect inside the grace window needs no branch of its own: branch 1
+       matches first (!was_any, since the zero-transition cleared it) and clears
+       `pending`, cancelling the fire. */
 
     if (st->pending && !any_connected && (now_ms - st->pending_ms) >= debounce_ms) {
         st->pending = false;

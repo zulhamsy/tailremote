@@ -21,7 +21,9 @@ bool tr_lock_is_locked(void) {
        belongs to no known session, so fall back to it only when unset. */
     if (tr_proc_find_in_path("loginctl")) {
         const char *sid = getenv("XDG_SESSION_ID");
-        const char *sel = (sid && sid[0]) ? sid : "self";
+        /* Reject a leading '-' so the value can never be parsed by loginctl as an
+           option; fall back to `self` in that (or empty/unset) case. */
+        const char *sel = (sid && sid[0] && sid[0] != '-') ? sid : "self";
         const char *argv[] = {"loginctl", "show-session", sel, "-p", "LockedHint", NULL};
         char *out = NULL;
         size_t len = 0;

@@ -147,6 +147,14 @@ int main(void) {
     assert(strcmp(ptext, "W") == 0);
     assert(tr_settings_load_share_tab_is_direct() == false);
 
+    /* ...and the lock setters also preserve the directNetwork block
+       (token/port) written earlier by tr_settings_save_direct(). */
+    tr_direct_settings_t ds_kept;
+    tr_settings_load_direct(&ds_kept);
+    assert(ds_kept.has_enabled && ds_kept.enabled);
+    assert(ds_kept.port == 41641);
+    assert(strcmp(ds_kept.token, "0123456789abcdef") == 0);
+
     cleanup_config(dir);
     unsetenv("XDG_CONFIG_HOME");
     rmdir(dir);

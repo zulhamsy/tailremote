@@ -156,6 +156,7 @@ void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 
 uint64_t tr_host_now_ms(void) { return 0; }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
+void tr_host_lock_suppress(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
 
 void tailhttp_pacer_session_started(void) {}

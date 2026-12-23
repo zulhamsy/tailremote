@@ -37,6 +37,7 @@ static void test_select_command(void) {
     /* nothing available -> false, and out unchanged/empty */
     out[0] = 'x';
     assert(!tr_lock_select_command(NULL, false, false, false, false, out, sizeof out));
+    assert(out[0] == 'x'); /* no candidate leaves `out` untouched */
     /* empty override is treated as "no override" */
     assert(tr_lock_select_command("", false, true, false, false, out, sizeof out));
     assert(strcmp(out, "loginctl lock-session") == 0);

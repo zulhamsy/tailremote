@@ -223,6 +223,11 @@ void tr_host_wake_reaper(tr_host_t *host) {
     pthread_mutex_unlock(&host->reaper_mu);
 }
 
+void tr_host_lock_suppress(tr_host_t *host) {
+    if (!host) return;
+    atomic_store(&host->lock_suppress, true);
+}
+
 static bool host_has_active_sessions_locked(const tr_host_t *host) {
     if (!host) return false;
     if (host->pending_offers > 0) return true;
@@ -263,6 +268,10 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
     if (!host) return;
     if (!tr_settings_load_privacy_hide_physical()) return;
 
+    /* Sample the lock state BEFORE taking privacy_mu: tr_lock_is_locked() spawns
+       loginctl/omarchy (up to ~3 s), which must not be held across the mutex. */
+    bool locked = tr_lock_is_locked();
+
     /* Serialise against maybe_release on the reaper thread and against a second
        concurrent offer; the controller has no internal locking. */
     pthread_mutex_lock(&host->privacy_mu);
@@ -271,7 +280,7 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
            lock surface, so activating privacy while locked would hide the very
            lock screen the remote needs to type into. Skip privacy for this
            session group (documented); it applies normally next time. */
-        if (tr_lock_is_locked()) {
+        if (locked) {
             if (!host->privacy_lock_skip_logged) {
                 host->privacy_lock_skip_logged = true;
                 fprintf(stderr, "tailremote: privacy: host is locked; "
@@ -488,25 +497,35 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
 
 /* Advance the lock-on-disconnect state machine one reaper tick. This runs only
    on the reap path (after the privacy release), never from tr_host_stop, so a
-   host stop/restart/upgrade can never lock the machine. The lock state is
-   snapshotted (RESTORE only) at the first connected session of a group, and the
-   lock is fired after the debounce on the last disconnect. Detection and firing
-   spawn subprocesses, so they run with host->mu released. `lock_state` is
-   reaper-thread-owned and `lock_mode` is immutable after create. */
+   host stop/restart/upgrade can never lock the machine. `any` is session
+   *presence* (a slot or a pending offer), so a 1->1 replacement never reads as
+   empty. The lock state is snapshotted (RESTORE only) at the first presence of a
+   group, and the lock is fired after the debounce on the last teardown.
+   Detection and firing spawn subprocesses, so they run with host->mu released.
+   `lock_state` is reaper-thread-owned and `lock_mode` is immutable after create. */
 void tr_host_lock_tick(tr_host_t *host) {
     if (!host) return;
 
     pthread_mutex_lock(&host->mu);
-    bool any = host_any_session_connected_locked(host);
+    bool any = host_has_active_sessions_locked(host);
     tr_lock_mode_t mode = host->lock_mode;
     pthread_mutex_unlock(&host->mu);
+
+    /* Consume any rotation-suppress raised by a control-plane detach: a token
+       rotation can momentarily empty the session table and would otherwise look
+       like a "last session left" transition the spec forbids firing on. Still
+       run tr_lock_step so the state machine stays consistent (the fire alone is
+       held back). */
+    bool suppress = atomic_exchange(&host->lock_suppress, false);
 
     uint64_t now = tr_host_now_ms();
     bool locked_now =
         tr_lock_needs_snapshot(&host->lock_state, mode, any) ? tr_lock_is_locked() : false;
     tr_lock_action_t act = tr_lock_step(&host->lock_state, mode, any, now,
                                         TR_LOCK_DEBOUNCE_MS, locked_now);
-    if (act == TR_LOCK_ACT_FIRE && !tr_lock_is_locked()) {
+    if (act == TR_LOCK_ACT_FIRE && !suppress && !tr_lock_is_locked()) {
+        /* A fail-open "not locked" here is harmless: it simply re-runs a locker
+           that is idempotent when the host is already locked. */
         if (!tr_lock_fire()) {
             fprintf(stderr, "tailremote: lock: no locker available; skipping lock-on-disconnect\n");
         }

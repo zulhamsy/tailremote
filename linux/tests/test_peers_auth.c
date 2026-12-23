@@ -34,6 +34,7 @@ bool tr_host_direct_token_matches(const char *candidate, const char *expected) {
     return candidate && expected && strcmp(candidate, expected) == 0;
 }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
+void tr_host_lock_suppress(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
 void tr_host_sync_direct_mdns(tr_host_t *host) { (void)host; }
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) { (void)host; (void)s; return false; }

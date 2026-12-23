@@ -280,6 +280,7 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
             }
         }
         if (close_count > 0) {
+            tr_host_lock_suppress(host);
             tr_host_refresh_idle_inhibit_locked(host);
             need_wake = tr_host_update_idle_state_locked(host);
         }

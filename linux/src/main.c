@@ -450,6 +450,48 @@ static int cmd_status(int argc, char **argv) {
             if (npath[0]) append_meta(meta, sizeof(meta), &mlen, npath);
             else if (is_direct) append_meta(meta, sizeof(meta), &mlen, "direct");
             if (cstate[0]) append_meta(meta, sizeof(meta), &mlen, cstate);
+            {
+                const tr_jv_t *tgt = tr_jv_get(s, "rtcTargetBps");
+                const tr_jv_t *avail = tr_jv_get(s, "rtcAvailableBps");
+                const tr_jv_t *rtt = tr_jv_get(s, "rtcRttMs");
+                int64_t drops = tr_jv_i64(tr_jv_get(s, "rtcSlabDrops"), 0);
+                int64_t nack = tr_jv_i64(tr_jv_get(s, "rtcNack"), 0);
+                int64_t retx = tr_jv_i64(tr_jv_get(s, "rtcRetransPkts"), 0);
+                int64_t kf = tr_jv_i64(tr_jv_get(s, "rtcKeyframesSent"), 0);
+                int64_t pli = tr_jv_i64(tr_jv_get(s, "rtcPli"), 0);
+                if (tr_jv_is_num(tgt)) {
+                    snprintf(tmp, sizeof(tmp), "tgt=%lldk", (long long)(tr_jv_i64(tgt, 0) / 1000));
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (tr_jv_is_num(avail)) {
+                    snprintf(tmp, sizeof(tmp), "avail=%lldk", (long long)(tr_jv_i64(avail, 0) / 1000));
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (tr_jv_is_num(rtt)) {
+                    snprintf(tmp, sizeof(tmp), "rtt=%lldms", (long long)tr_jv_i64(rtt, 0));
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (drops > 0) {
+                    snprintf(tmp, sizeof(tmp), "slabdrops=%lld", (long long)drops);
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (kf > 0) {
+                    snprintf(tmp, sizeof(tmp), "kf=%lld", (long long)kf);
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (pli > 0) {
+                    snprintf(tmp, sizeof(tmp), "pli=%lld", (long long)pli);
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (nack > 0) {
+                    snprintf(tmp, sizeof(tmp), "nack=%lld", (long long)nack);
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+                if (retx > 0) {
+                    snprintf(tmp, sizeof(tmp), "retx=%lld", (long long)retx);
+                    append_meta(meta, sizeof(meta), &mlen, tmp);
+                }
+            }
             if (istate[0] && strcmp(istate, "connected") != 0) {
                 snprintf(tmp, sizeof(tmp), "ice=%s", istate);
                 append_meta(meta, sizeof(meta), &mlen, tmp);

@@ -144,6 +144,21 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_uint(&jb, "height", frame_h);
         tr_jb_kv_int(&jb, "fps", s->fps);
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
+        /* Transport diagnostics (read-only). These separate a sender-side
+           stall (slab drops, retransmits, keyframe churn) from a bitrate target
+           sitting above the link (target vs available) when loss rises under
+           motion. Cumulative counters: read twice and diff. */
+        tr_jb_kv_uint(&jb, "rtcTargetBps", rstats.target_bitrate_bps);
+        tr_jb_kv_uint(&jb, "rtcAvailableBps", rstats.available_outgoing_bitrate_bps);
+        tr_jb_kv_int(&jb, "rtcRttMs", (int64_t)(rstats.rtt_ms + 0.5));
+        tr_jb_kv_uint(&jb, "rtcFramesSent", rstats.frames_sent);
+        tr_jb_kv_uint(&jb, "rtcKeyframesSent", rstats.keyframes_sent);
+        tr_jb_kv_uint(&jb, "rtcSlabDrops", rstats.slab_drops);
+        tr_jb_kv_uint(&jb, "rtcNack", rstats.nack_count);
+        tr_jb_kv_uint(&jb, "rtcRetransPkts", rstats.retransmitted_packets_sent);
+        tr_jb_kv_uint(&jb, "rtcPli", rstats.pli_count);
+        tr_jb_kv_uint(&jb, "rtcFir", rstats.fir_count);
+        tr_jb_kv_uint(&jb, "rtcRrReceived", rstats.rtcp_rr_received);
         if (backend[0]) tr_jb_kv_str(&jb, "encoder", backend);
         tr_jb_kv_str(&jb, "capture", atomic_load(&s->capture_dmabuf) ? "dmabuf" : "shm");
         if (!s->direct) {

@@ -6,8 +6,6 @@
 #include <string.h>
 #include <strings.h>
 
-#include "tr_diag.h"
-
 static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port, bool switch_direction) {
     if (!peer_dns || !peer_dns[0]) return false;
     const tr_curl_api_t *curl = tr_curl_get();
@@ -133,10 +131,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tr_json_free(body);
         tailhttp_send_error(conn, 400, "Invalid maxBitrateMbps", NULL, false);
         return;
-    }
-    uint32_t diag_cap = tr_diag_bitrate_clamp();
-    if (diag_cap > 0 && diag_cap < max_bps) {
-        max_bps = diag_cap;
     }
     bool want_audio = tr_jv_bool(tr_jv_get(body, "audio"), false);
     bool show_cursor = tr_jv_bool(tr_jv_get(body, "showCursor"), false);

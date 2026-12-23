@@ -36,6 +36,11 @@ static int g_draw_n;
 static int g_clear_n;
 static char g_draw_mon[64];
 
+/* physical-input guard: how often block/unblock ran and the last block return */
+static int g_block_n;
+static int g_unblock_n;
+static int g_block_rc;
+
 /* Omarchy per-monitor blocks: the reported active workspace, focus calls,
    renumber calls {from,to}, and an ordered event log (m/f/c) that pins the
    focus-before-renumber order which avoids the headless placeholder collision. */
@@ -111,6 +116,17 @@ static void fake_clear_surface(void) {
     g_clear_n++;
 }
 
+static int fake_block_input(void) {
+    g_block_n++;
+    ev("b");
+    return g_block_rc;
+}
+
+static void fake_unblock_input(void) {
+    g_unblock_n++;
+    ev("u");
+}
+
 static int fake_active_workspace_id(const char *monitor, int *out_id) {
     (void)monitor;
     if (out_id) *out_id = g_active_ws;
@@ -167,6 +183,8 @@ static const tr_privacy_ops_t fake_ops = {
     fake_active_workspace_id,
     fake_focus_workspace,
     fake_change_workspace_id,
+    fake_block_input,
+    fake_unblock_input,
 };
 
 /* ---- helpers -------------------------------------------------------------- */
@@ -189,6 +207,9 @@ static void reset(void) {
     g_draw_n = 0;
     g_clear_n = 0;
     g_draw_mon[0] = '\0';
+    g_block_n = 0;
+    g_unblock_n = 0;
+    g_block_rc = 0;
     g_active_ws = 0;
     g_focus_n = 0;
     g_focus_ws = 0;
@@ -678,10 +699,10 @@ static void test_renumber_into_headless_block(void) {
     assert(p.headless_block == 71);
 
     /* order matters: move keeping ids, focus the user's workspace (releasing the
-       placeholder), then adopt 1->711 and 2->712 */
-    const char *want[] = { "m1", "m2", "f1", "c1_711", "c2_712" };
-    assert(g_ev_n == 5);
-    for (int i = 0; i < 5; ++i) assert(strcmp(g_ev[i], want[i]) == 0);
+       placeholder), then adopt 1->711 and 2->712, then grab the input last */
+    const char *want[] = { "m1", "m2", "f1", "c1_711", "c2_712", "b" };
+    assert(g_ev_n == 6);
+    for (int i = 0; i < 6; ++i) assert(strcmp(g_ev[i], want[i]) == 0);
     assert(g_focus_n == 1 && g_focus_ws == 1);
     assert(g_renamed_n == 2);
     assert(g_renamed[0][0] == 1 && g_renamed[0][1] == 711);
@@ -720,6 +741,112 @@ static void test_no_block_keeps_ids(void) {
     tr_privacy_deactivate(&p);
 }
 
+/* the physical-input guard is grabbed exactly once at the end of a successful
+   activation (after the workspace moves), released on deactivate, and neither an
+   idempotent re-activate nor a second deactivate calls it again. */
+static void test_block_activate_deactivate(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(g_block_n == 0 && g_unblock_n == 0);
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_is_active(&p));
+    assert(g_block_n == 1);   /* grabbed exactly once */
+    assert(g_unblock_n == 0);
+
+    /* ordered after the workspace move: m2 then b */
+    assert(g_ev_n == 2);
+    assert(strcmp(g_ev[0], "m2") == 0);
+    assert(strcmp(g_ev[1], "b") == 0);
+
+    /* idempotent re-activate must not grab again */
+    assert(tr_privacy_activate(&p, "eDP-1", warn, sizeof warn) == 0);
+    assert(g_block_n == 1);
+
+    /* deactivate releases exactly once */
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_unblock_n == 1);
+    assert(!tr_privacy_is_active(&p));
+
+    /* second deactivate is a no-op */
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_unblock_n == 1);
+}
+
+/* a failed activation must never leave the input grabbed. */
+static void test_block_not_called_on_rollback(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(3, "eDP-1");
+    g_move_fail_ws = 3; /* the second move fails, triggering rollback */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(g_block_n == 0);
+}
+
+/* recover releases any grab a crashed run may have left, both when a stranded
+   output is found and on the nothing-stranded early return. */
+static void test_block_recover_unblocks(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon(TR_PRIVACY_HEADLESS_NAME, true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(42, TR_PRIVACY_HEADLESS_NAME);
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+
+    assert(tr_privacy_recover(&p, NULL) == 0);
+    assert(g_unblock_n == 1);
+
+    /* nothing stranded: recovery still releases the input on its way out */
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_recover(&p, NULL) == 0);
+    assert(g_unblock_n == 1);
+}
+
+/* block_input returning -1 (unavailable) or 1 (degraded) is warn-and-continue:
+   activation still succeeds and stays active. */
+static void test_block_unavailable_continues(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+
+    g_block_rc = -1; /* guard unavailable */
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_is_active(&p));
+    assert(g_block_n == 1);
+    assert(warn[0] != '\0'); /* warned, but did not fail */
+    assert(tr_privacy_deactivate(&p) == 0);
+
+    /* degraded (partial grab) is likewise not a failure */
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    tr_privacy_init(&p, &fake_ops);
+    g_block_rc = 1;
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_is_active(&p));
+    assert(g_block_n == 1);
+    assert(tr_privacy_deactivate(&p) == 0);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
@@ -742,6 +869,10 @@ int main(void) {
     test_recover_excludes_host_headless();
     test_surface_draw_clear();
     test_surface_not_drawn_on_failure();
+    test_block_activate_deactivate();
+    test_block_not_called_on_rollback();
+    test_block_recover_unblocks();
+    test_block_unavailable_continues();
     puts("ok");
     return 0;
 }

@@ -124,6 +124,13 @@ static int sweep_off_headless(tr_privacy_t *p, const char *headless, const char 
     return fails;
 }
 
+/* Release the physical-input grab if the guard op is bound. Idempotent: the
+   real op tolerates a release when nothing is grabbed, so it is safe to call on
+   every teardown and rollback path even when this activation never blocked. */
+static void unblock_if_bound(tr_privacy_t *p) {
+    if (p->ops && p->ops->unblock_input) p->ops->unblock_input();
+}
+
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops) {
     if (!p) return;
     memset(p, 0, sizeof(*p));
@@ -212,6 +219,7 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
     tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
     int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
     if (wn < 0) {
+        unblock_if_bound(p);
         if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
         p->headless[0] = '\0';
         p->headless_created = false;
@@ -253,6 +261,7 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
             p->ops->move_workspace(ws[i].id, p->headless) != 0) {
             undo_moves(p);
+            unblock_if_bound(p);
             if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
             p->headless[0] = '\0';
             p->headless_created = false;
@@ -289,6 +298,19 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
     if (p->ops->draw_surface) {
         /* Best-effort: a failed cover must not fail activation. */
         (void)p->ops->draw_surface(monitor);
+    }
+
+    /* Grab the physical keyboard/pointer last, once the desktop is fully hidden
+       (workspaces moved/adopted and focused). A guard that is unavailable (-1)
+       or only partially grabbed (1) is warn-and-continue: the desktop is still
+       hidden, so activation stays successful. */
+    if (p->ops->block_input) {
+        int brc = p->ops->block_input();
+        if (brc != 0) {
+            set_warn(warn, warn_cap,
+                     brc < 0 ? "physical input guard unavailable; console input not blocked"
+                             : "physical input guard degraded; some console input may reach the desktop");
+        }
     }
     p->active = true;
     return 0;
@@ -335,6 +357,7 @@ int tr_privacy_deactivate(tr_privacy_t *p) {
     }
 
     if (p->ops->clear_surface) p->ops->clear_surface();
+    unblock_if_bound(p);
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';
@@ -358,6 +381,7 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
             ours = true; /* marker present: the stranded output is ours */
         } else {
             if (p->ops->clear_surface) p->ops->clear_surface();
+            unblock_if_bound(p);
             p->active = false;
             p->headless_block = 0;
             return 0; /* nothing stranded: safe to clear the marker */
@@ -377,6 +401,7 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     }
 
     if (p->ops->clear_surface) p->ops->clear_surface();
+    unblock_if_bound(p);
     p->active = false;
     p->moved_n = 0;
     p->headless[0] = '\0';

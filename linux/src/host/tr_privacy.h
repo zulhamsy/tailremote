@@ -37,6 +37,17 @@ typedef struct {
     int (*active_workspace_id)(const char *monitor, int *out_id);
     int (*focus_workspace)(int ws);
     int (*change_workspace_id)(int ws, int new_id);
+    /* Physical-input guard (optional; may be NULL). block_input grabs the
+       machine's physical keyboard/pointer so a person at the console cannot
+       type or click into the hidden desktop: returns 0 when grabbed, 1 when
+       only partially grabbed (degraded), -1 when unavailable. The last two are
+       warn-and-continue and never fail activation. unblock_input releases the
+       grab and is idempotent. The controller owns the lifecycle: block once at
+       the end of a successful activation, unblock on deactivate, on recover, and
+       on every activation rollback (never leave input grabbed). Both are wired
+       to the real guard client in Task 7. */
+    int (*block_input)(void);
+    void (*unblock_input)(void);
 } tr_privacy_ops_t;
 
 /* Production ops backed by tr_hypr + tr_capture. Declared here so the host can

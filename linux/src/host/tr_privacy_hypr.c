@@ -80,4 +80,8 @@ const tr_privacy_ops_t tr_privacy_hypr_ops = {
     ops_active_workspace_id,
     ops_focus_workspace,
     ops_change_workspace_id,
+    /* Physical-input guard ops are wired here in Task 7; left NULL until then.
+       Explicit NULLs (not zero-init) keep -Wmissing-field-initializers quiet. */
+    NULL, /* block_input */
+    NULL, /* unblock_input */
 };

@@ -471,6 +471,13 @@ static int cmd_status(int argc, char **argv) {
         printf("Sessions:   none\n");
     }
 
+    bool locked = tr_jv_bool(tr_jv_get(root, "locked"), false);
+    printf("Locked:     %s\n", locked ? "yes" : "no");
+    const char *lock_mode = tr_jv_str(tr_jv_get(root, "lockOnDisconnect"), "");
+    if (lock_mode[0]) {
+        printf("LockOnDisconnect: %s\n", lock_mode);
+    }
+
     const char *last_err = tr_jv_str(tr_jv_get(root, "lastSessionError"), "");
     if (last_err[0]) {
         printf("LastError:  %s\n", last_err);

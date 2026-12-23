@@ -135,6 +135,7 @@ set(TR_LINUX_SOURCES
   src/mdns/tr_mdns.c
   src/host/tr_host.c
   src/host/tr_privacy.c
+  src/host/tr_privacy_text.c
   src/host/tr_privacy_hypr.c
   src/host/tr_input_guard.c
   src/host/tr_host_http.c
@@ -406,6 +407,21 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_hypr_parse PRIVATE dl m)
   add_test(NAME test_hypr_parse COMMAND test_hypr_parse)
+
+  add_executable(test_privacy_text
+    tests/test_privacy_text.c
+    src/host/tr_privacy_text.c
+  )
+  target_include_directories(test_privacy_text PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_privacy_text PRIVATE _GNU_SOURCE)
+  target_compile_options(test_privacy_text PRIVATE
+    -Wall -Wextra -Werror -UNDEBUG
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  add_test(NAME test_privacy_text COMMAND test_privacy_text)
 
   add_executable(test_privacy
     tests/test_privacy.c

@@ -1,0 +1,127 @@
+/* linux/tests/test_privacy_text.c */
+#include "host/tr_privacy_text.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static tr_privacy_text_ctx_t sample_ctx(void) {
+    tr_privacy_text_ctx_t c;
+    memset(&c, 0, sizeof c);
+    snprintf(c.hostname, sizeof c.hostname, "%s", "workstation");
+    snprintf(c.client, sizeof c.client, "%s", "alice-phone");
+    snprintf(c.origin, sizeof c.origin, "%s", "100.64.0.5");
+    snprintf(c.since, sizeof c.since, "%s", "09:41");
+    c.count = 2;
+    return c;
+}
+
+static void test_full_substitution(void) {
+    tr_privacy_text_ctx_t c = sample_ctx();
+    char out[256];
+    assert(tr_privacy_text_resolve(
+        "{hostname} {client} {origin} {since} {count} {now}", &c, "12:00",
+        out, sizeof out));
+    assert(strcmp(out, "workstation alice-phone 100.64.0.5 09:41 2 12:00") == 0);
+
+    /* A multiline template (the default shape) resolves line by line. */
+    assert(tr_privacy_text_resolve("Remote session active\n{client} - since {since}",
+                                   &c, "12:00", out, sizeof out));
+    assert(strcmp(out, "Remote session active\nalice-phone - since 09:41") == 0);
+}
+
+static void test_unknown_token_empty(void) {
+    tr_privacy_text_ctx_t c = sample_ctx();
+    char out[64];
+
+    assert(tr_privacy_text_resolve("a{x}b", &c, "n", out, sizeof out));
+    assert(strcmp(out, "ab") == 0);
+
+    /* An empty name collapse too. */
+    assert(tr_privacy_text_resolve("a{}b", &c, "n", out, sizeof out));
+    assert(strcmp(out, "ab") == 0);
+
+    /* An unterminated brace is literal, not a token. */
+    assert(tr_privacy_text_resolve("a{hostname", &c, "n", out, sizeof out));
+    assert(strcmp(out, "a{hostname") == 0);
+}
+
+static void test_now_null_or_empty(void) {
+    tr_privacy_text_ctx_t c = sample_ctx();
+    char out[64];
+
+    assert(tr_privacy_text_resolve("[{now}]", &c, NULL, out, sizeof out));
+    assert(strcmp(out, "[]") == 0);
+
+    assert(tr_privacy_text_resolve("[{now}]", &c, "", out, sizeof out));
+    assert(strcmp(out, "[]") == 0);
+
+    assert(tr_privacy_text_resolve("[{now}]", &c, "23:59", out, sizeof out));
+    assert(strcmp(out, "[23:59]") == 0);
+}
+
+static void test_values_verbatim_no_reexpansion(void) {
+    tr_privacy_text_ctx_t c;
+    memset(&c, 0, sizeof c);
+    /* A hostile/odd client: braces, a quote, and a token-looking substring that
+       must NOT be expanded. */
+    snprintf(c.client, sizeof c.client, "%s", "e{now}\"vil");
+    c.count = 0;
+
+    char out[128];
+    assert(tr_privacy_text_resolve("<{client}>", &c, "12:00", out, sizeof out));
+    assert(strcmp(out, "<e{now}\"vil>") == 0);
+
+    /* {now} itself still expands when it is in the template, not the value. */
+    assert(tr_privacy_text_resolve("{client}@{now}", &c, "12:00", out, sizeof out));
+    assert(strcmp(out, "e{now}\"vil@12:00") == 0);
+}
+
+static void test_truncation_bounded_nul_terminated(void) {
+    tr_privacy_text_ctx_t c = sample_ctx();
+    char out[8];
+    memset(out, 'X', sizeof out);
+
+    assert(tr_privacy_text_resolve("{hostname}-{client}-tail", &c, "now", out,
+                                   sizeof out));
+    assert(out[sizeof out - 1] == '\0');   /* NUL-terminated */
+    assert(strlen(out) == sizeof out - 1); /* exactly capped, no overflow */
+    assert(strcmp(out, "worksta") == 0);
+
+    /* cap 1 leaves only the terminator. */
+    char one[1] = { 'Z' };
+    (void)tr_privacy_text_resolve("abc", &c, "now", one, sizeof one);
+    assert(one[0] == '\0');
+}
+
+static void test_null_and_empty(void) {
+    tr_privacy_text_ctx_t c = sample_ctx();
+    char out[32];
+
+    assert(tr_privacy_text_resolve(NULL, &c, "now", out, sizeof out) == false);
+
+    /* An empty template writes nothing. */
+    assert(tr_privacy_text_resolve("", &c, "now", out, sizeof out) == false);
+
+    /* A template that is only an unknown token writes nothing. */
+    assert(tr_privacy_text_resolve("{nope}", &c, "now", out, sizeof out) == false);
+}
+
+static void test_null_ctx_values_empty(void) {
+    char out[32];
+    /* ctx == NULL: every value placeholder is empty, literals still emit. */
+    assert(tr_privacy_text_resolve("a{client}b{now}", NULL, "12:00", out, sizeof out));
+    assert(strcmp(out, "ab12:00") == 0);
+}
+
+int main(void) {
+    test_full_substitution();
+    test_unknown_token_empty();
+    test_now_null_or_empty();
+    test_values_verbatim_no_reexpansion();
+    test_truncation_bounded_nul_terminated();
+    test_null_and_empty();
+    test_null_ctx_values_empty();
+    puts("ok");
+    return 0;
+}

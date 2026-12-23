@@ -164,6 +164,7 @@ set(TR_LINUX_SOURCES
   src/capture/tr_capture_pipewire_cursor.c
   src/encoder/tr_encoder_nvenc.c
   src/encoder/tr_encoder_nvenc_probe.c
+  src/encoder/tr_nvenc_scale.c
   src/encoder/tr_encoder_vaapi.c
   src/encoder/tr_vaapi_device.c
   src/encoder/tr_vaapi_upload.c

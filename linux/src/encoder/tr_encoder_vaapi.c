@@ -90,6 +90,7 @@ static void vaapi_free_encode_resources(tr_vaapi_ctx_t *enc) {
     if (!enc->dpy) {
         return;
     }
+    tr_vaapi_shm_vpp_clear(enc);
     if (enc->has_upload_image) {
         enc->libs.vaDestroyImage(enc->dpy, enc->upload_image.image_id);
         enc->has_upload_image = false;
@@ -277,6 +278,7 @@ void *tr_vaapi_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
     enc->vpp_cfg_id        = VA_INVALID_ID;
     enc->vpp_ctx_id        = VA_INVALID_ID;
     enc->input_surface     = VA_INVALID_SURFACE;
+    enc->shm_rgb_surface   = VA_INVALID_SURFACE;
     enc->recon_surfaces[0] = VA_INVALID_SURFACE;
     enc->recon_surfaces[1] = VA_INVALID_SURFACE;
     enc->coded_buf         = VA_INVALID_ID;

@@ -267,6 +267,20 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
        concurrent offer; the controller has no internal locking. */
     pthread_mutex_lock(&host->privacy_mu);
     if (!tr_privacy_is_active(&host->privacy)) {
+        /* A headless output created after the compositor locked may not get a
+           lock surface, so activating privacy while locked would hide the very
+           lock screen the remote needs to type into. Skip privacy for this
+           session group (documented); it applies normally next time. */
+        if (tr_lock_is_locked()) {
+            if (!host->privacy_lock_skip_logged) {
+                host->privacy_lock_skip_logged = true;
+                fprintf(stderr, "tailremote: privacy: host is locked; "
+                                "skipping activation for this session group\n");
+            }
+            pthread_mutex_unlock(&host->privacy_mu);
+            return;
+        }
+
         /* Write the crash marker BEFORE mutating anything. If the host dies part
            way through activation (after moving a workspace, before it could be
            recorded), the next start must still run recovery rather than leave

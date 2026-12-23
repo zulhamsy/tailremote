@@ -128,6 +128,10 @@ struct tr_host {
     pthread_mutex_t vdisp_mu;
     pthread_mutex_t sleep_inhibit_mu;
     pthread_mutex_t privacy_mu;
+    /* One-shot for the host lifetime: set after activation is skipped because
+       the host was locked, so the notice logs once rather than per offer.
+       Protected by privacy_mu. */
+    bool privacy_lock_skip_logged;
     bool stopping;
     uint64_t direct_auth_gen;
     int pending_offers;

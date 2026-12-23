@@ -1,16 +1,25 @@
 #include "host/tr_input_guard.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Largest reply line the guard protocol can produce (matches
    TR_GUARD_REPLY_CAP in tr_guard_server.h). */
 #define TR_INPUT_GUARD_REPLY_CAP 512
+
+/* How long a reply read may block before it is abandoned. The guard is a
+   warn-and-continue dependency on a security-relevant path, so a guard that
+   accepts the connection but never answers must never hang the caller. */
+#define TR_INPUT_GUARD_DEFAULT_TIMEOUT_MS 5000
 
 static char g_last_reply[TR_INPUT_GUARD_REPLY_CAP];
 
@@ -38,12 +47,44 @@ static int write_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
-/* Read up to one newline-terminated line into out (bounded). Byte-wise so a
-   line split across several reads is reassembled. Strips the trailing newline
-   and CR. Returns 0 on success, -1 when the peer closed before any byte. */
-static int read_line(int fd, char *out, size_t cap) {
+/* Reply-read timeout in milliseconds, from TAILREMOTE_GUARD_TIMEOUT_MS
+   (default 5000). A missing, non-numeric or non-positive value falls back to
+   the default so a bad environment can never disable the bound. */
+static int reply_timeout_ms(void) {
+    const char *env = getenv("TAILREMOTE_GUARD_TIMEOUT_MS");
+    if (env == NULL || *env == '\0') return TR_INPUT_GUARD_DEFAULT_TIMEOUT_MS;
+    char *end = NULL;
+    const long v = strtol(env, &end, 10);
+    if (end == env || *end != '\0' || v <= 0) return TR_INPUT_GUARD_DEFAULT_TIMEOUT_MS;
+    return v > INT_MAX ? INT_MAX : (int)v;
+}
+
+static long monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Read up to one newline-terminated line into out (bounded), waiting at most
+   `timeout` ms in total so a silent guard cannot block the caller. Byte-wise
+   so a line split across several reads is reassembled; poll-guarded so the
+   deadline is enforced before each read. Strips the trailing newline and CR.
+   Returns 0 on success, -1 on timeout/error/EOF-without-data. */
+static int read_line(int fd, char *out, size_t cap, int timeout) {
     size_t n = 0;
+    const long deadline = monotonic_ms() + timeout;
     while (n + 1 < cap) {
+        const long remaining = deadline - monotonic_ms();
+        if (remaining <= 0) return -1; /* timed out */
+
+        struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+        const int pr = poll(&pfd, 1, (int)remaining);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) return -1; /* timed out */
+
         char c;
         const ssize_t r = read(fd, &c, 1);
         if (r < 0) {
@@ -102,7 +143,9 @@ int tr_input_guard_grab(tr_input_guard_t *g, const char *socket_path) {
     }
 
     char line[TR_INPUT_GUARD_REPLY_CAP];
-    if (read_line(fd, line, sizeof(line)) != 0) {
+    if (read_line(fd, line, sizeof(line), reply_timeout_ms()) != 0) {
+        /* No reply within the bound: fail the grab and never hold the fd. */
+        set_last_reply("ERR timeout");
         close(fd);
         return -1;
     }
@@ -125,9 +168,13 @@ void tr_input_guard_release(tr_input_guard_t *g) {
 
     if (write_all(g->fd, "RELEASE\n", 8) == 0) {
         char line[TR_INPUT_GUARD_REPLY_CAP];
-        if (read_line(g->fd, line, sizeof(line)) == 0) set_last_reply(line);
+        if (read_line(g->fd, line, sizeof(line), reply_timeout_ms()) == 0) {
+            set_last_reply(line);
+        }
     }
 
+    /* Always close, even when the guard never answered: teardown must not
+       hang on a silent guard. The guard releases the grab on our EOF. */
     close(g->fd);
     g->fd = -1;
 }

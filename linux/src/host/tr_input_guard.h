@@ -22,17 +22,23 @@ typedef struct { int fd; } tr_input_guard_t;
    (the block is effective but incomplete), and -1 on connect/send/read failure
    or "ERR <reason>". On success (0 or 1) the connection is left open in g->fd
    and must be held: the guard keeps the grab for as long as the peer stays
-   connected. On failure g->fd is left < 0 and nothing is held. */
+   connected. On failure g->fd is left < 0 and nothing is held.
+
+   The reply read is bounded by TAILREMOTE_GUARD_TIMEOUT_MS (default 5000 ms) so
+   a guard that accepts the connection but never answers cannot hang the caller;
+   on timeout grab returns -1 (last_reply "ERR timeout"). */
 int tr_input_guard_grab(tr_input_guard_t *g, const char *socket_path);
 
 /* Send RELEASE on a held connection, read the reply, then close it (g->fd
-   becomes -1). Idempotent and safe on a guard that was never grabbed. */
+   becomes -1). Idempotent and safe on a guard that was never grabbed. The
+   reply read is bounded by TAILREMOTE_GUARD_TIMEOUT_MS (default 5000 ms); on
+   timeout it still closes and returns, so teardown never hangs. */
 void tr_input_guard_release(tr_input_guard_t *g);
 
 /* The first reply line of the most recent grab/release, with its trailing
-   newline stripped (e.g. "OK", "OK DEGRADED kbd", "ERR busy"). Never NULL.
-   Backed by a static buffer shared by all guard clients: valid until the next
-   guard call. */
+   newline stripped (e.g. "OK", "OK DEGRADED kbd", "ERR busy", or "ERR timeout"
+   when the guard did not answer in time). Never NULL. Backed by a static buffer
+   shared by all guard clients: valid until the next guard call. */
 const char *tr_input_guard_last_reply(const tr_input_guard_t *g);
 
 #ifdef __cplusplus

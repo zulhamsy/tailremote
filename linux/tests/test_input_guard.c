@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- fake guard server ---------------------------------------------------- */
@@ -23,6 +24,7 @@
 typedef struct {
     const char *path;
     const char *grab_reply;
+    int silent; /* accept the connection but never reply */
 
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -92,11 +94,12 @@ static void *fake_guard_thread(void *arg) {
     pthread_cond_broadcast(&f->cv);
     pthread_mutex_unlock(&f->mu);
 
-    write_all(cfd, f->grab_reply);
+    if (!f->silent) write_all(cfd, f->grab_reply);
 
     /* Block for the next command. If the client dropped the connection after
        GRAB instead of holding it, this read returns EOF (0 bytes) and the
-       release flag is never set. */
+       release flag is never set. A silent server keeps the connection open and
+       never answers, so the client can only leave by timing out and closing. */
     const int got = read_line(cfd, f->release_cmd, sizeof(f->release_cmd));
     pthread_mutex_lock(&f->mu);
     if (got == 0) {
@@ -107,7 +110,7 @@ static void *fake_guard_thread(void *arg) {
     pthread_cond_broadcast(&f->cv);
     pthread_mutex_unlock(&f->mu);
 
-    if (got > 0) write_all(cfd, "OK\n");
+    if (got > 0 && !f->silent) write_all(cfd, "OK\n");
 
     close(cfd);
     close(lfd);
@@ -127,6 +130,12 @@ static int flag_value(fake_guard_t *f, int *flag) {
     return v;
 }
 
+static long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
 /* Start a server thread and wait until it is listening. */
 static void start_guard(fake_guard_t *f, pthread_t *th, const char *path,
                         const char *reply) {
@@ -135,6 +144,7 @@ static void start_guard(fake_guard_t *f, pthread_t *th, const char *path,
     pthread_cond_init(&f->cv, NULL);
     f->path = path;
     f->grab_reply = reply;
+    f->silent = (reply == NULL); /* NULL reply: accept but never answer */
     assert(pthread_create(th, NULL, fake_guard_thread, f) == 0);
     wait_flag(f, &f->listening);
 }
@@ -249,11 +259,44 @@ static void test_grab_missing_socket_returns_minus_one(void) {
     rmdir(dir);
 }
 
+/* A guard that accepts the connection but never replies must not hang the
+   caller: the bounded reply read returns -1 with a timeout reply, promptly, and
+   the client closes. The test would hang (and ctest time out) without the
+   bound. */
+static void test_grab_no_reply_times_out(void) {
+    char dir[] = "/tmp/tr_input_guard_silent_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char path[128];
+    snprintf(path, sizeof(path), "%s/guard.sock", dir);
+
+    fake_guard_t f;
+    pthread_t th;
+    start_guard(&f, &th, path, NULL); /* silent: accept, never answer */
+
+    assert(setenv("TAILREMOTE_GUARD_TIMEOUT_MS", "200", 1) == 0);
+
+    tr_input_guard_t g = {.fd = -1};
+    const long t0 = now_ms();
+    assert(tr_input_guard_grab(&g, path) == -1);
+    const long elapsed = now_ms() - t0;
+
+    assert(g.fd == -1);
+    assert(strcmp(tr_input_guard_last_reply(&g), "ERR timeout") == 0);
+    assert(elapsed >= 100);  /* actually waited for the configured timeout */
+    assert(elapsed < 2000);  /* and did not hang */
+
+    unsetenv("TAILREMOTE_GUARD_TIMEOUT_MS");
+    stop_guard(&f, th, path, dir);
+    assert(f.grab_seen == 1);
+    assert(f.eof_seen == 1); /* client closed after timing out */
+}
+
 int main(void) {
     test_grab_ok_holds_connection();
     test_grab_degraded_holds_connection();
     test_grab_err_returns_minus_one();
     test_grab_missing_socket_returns_minus_one();
+    test_grab_no_reply_times_out();
 
     puts("test_input_guard: all passed");
     return 0;

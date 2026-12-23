@@ -404,7 +404,7 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_guard_auth PRIVATE _GNU_SOURCE)
   target_compile_options(test_guard_auth PRIVATE
-    -Wall -Wextra -Werror
+    -Wall -Wextra -Werror -UNDEBUG
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   target_link_libraries(test_guard_auth PRIVATE pthread systemd)

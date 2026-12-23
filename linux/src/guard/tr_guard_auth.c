@@ -6,7 +6,8 @@
 #include <systemd/sd-login.h>
 
 bool tr_guard_verify_peer(uid_t peer_uid, uid_t active_seat_uid) {
-    return peer_uid != 0 && peer_uid == active_seat_uid;
+    return peer_uid != (uid_t)-1 && active_seat_uid != (uid_t)-1 &&
+           peer_uid != 0 && peer_uid == active_seat_uid;
 }
 
 uid_t tr_guard_peer_uid(int fd) {

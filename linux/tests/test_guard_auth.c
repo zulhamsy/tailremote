@@ -12,6 +12,7 @@ int main(void) {
     assert(tr_guard_verify_peer(1000, 1000));           /* the seat owner */
     assert(!tr_guard_verify_peer((uid_t)-1, 1000));     /* unknown peer */
     assert(!tr_guard_verify_peer(1000, (uid_t)-1));     /* no active seat */
+    assert(!tr_guard_verify_peer((uid_t)-1, (uid_t)-1)); /* neither known */
 
     /* SO_PEERCRED round-trip: both ends of a socketpair report our own uid. */
     int sv[2];
@@ -19,7 +20,7 @@ int main(void) {
     uid_t self = getuid();
     assert(tr_guard_peer_uid(sv[0]) == self);
     assert(tr_guard_peer_uid(sv[1]) == self);
-    /* a regular file descriptor carries no peer credentials */
+    /* an invalid descriptor yields no peer credentials */
     assert(tr_guard_peer_uid(-1) == (uid_t)-1);
     close(sv[0]);
     close(sv[1]);

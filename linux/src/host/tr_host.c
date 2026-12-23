@@ -497,26 +497,36 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
 
 /* Advance the lock-on-disconnect state machine one reaper tick. This runs only
    on the reap path (after the privacy release), never from tr_host_stop, so a
-   host stop/restart/upgrade can never lock the machine. `any` is session
-   *presence* (a slot or a pending offer), so a 1->1 replacement never reads as
-   empty. The lock state is snapshotted (RESTORE only) at the first presence of a
-   group, and the lock is fired after the debounce on the last teardown.
-   Detection and firing spawn subprocesses, so they run with host->mu released.
-   `lock_state` is reaper-thread-owned and `lock_mode` is immutable after create. */
+   host stop/restart/upgrade can never lock the machine. The group-activity input
+   is tr_lock_group_active(): before the group is armed it follows an
+   actually-connected session (the spec's arming rule), and once armed it follows
+   session presence, so a 1->1 replacement or a transient RTC drop cannot read as
+   the group ending. The lock state is snapshotted (RESTORE only) at the first
+   connected session of a group, and the lock is fired after the debounce on the
+   last teardown. Detection and firing spawn subprocesses, so they run with
+   host->mu released. `lock_state` is reaper-thread-owned and `lock_mode` is
+   immutable after create. */
 void tr_host_lock_tick(tr_host_t *host) {
     if (!host) return;
 
+    /* Under host->mu compute both signals: `conn` is the RTC-connected truth
+       (the arming rule) and `present` counts any slot or pending offer (a
+       replacement). tr_lock_group_active picks which governs, keyed on whether
+       the group is already armed (reaper-thread-owned, read below). */
     pthread_mutex_lock(&host->mu);
-    bool any = host_has_active_sessions_locked(host);
+    bool conn = host_any_session_connected_locked(host);
+    bool present = host_has_active_sessions_locked(host);
     tr_lock_mode_t mode = host->lock_mode;
     pthread_mutex_unlock(&host->mu);
 
-    /* Consume any rotation-suppress raised by a control-plane detach: a token
-       rotation can momentarily empty the session table and would otherwise look
-       like a "last session left" transition the spec forbids firing on. Still
-       run tr_lock_step so the state machine stays consistent (the fire alone is
-       held back). */
-    bool suppress = atomic_exchange(&host->lock_suppress, false);
+    bool any = tr_lock_group_active(host->lock_state.was_any, conn, present);
+
+    /* A token rotation raises `lock_suppress`; while it is set we must not fire.
+       Clear it only once a session is genuinely connected again (the client
+       reconnected with the new token), so it survives the debounce ticks between
+       the rotation and the eventual FIRE. */
+    if (conn) atomic_store(&host->lock_suppress, false);
+    bool suppress = atomic_load(&host->lock_suppress);
 
     uint64_t now = tr_host_now_ms();
     bool locked_now =
@@ -529,6 +539,10 @@ void tr_host_lock_tick(tr_host_t *host) {
         if (!tr_lock_fire()) {
             fprintf(stderr, "tailremote: lock: no locker available; skipping lock-on-disconnect\n");
         }
+    } else if (act == TR_LOCK_ACT_FIRE && suppress) {
+        /* This zero-transition was the rotation itself: swallow the fire and drop
+           the flag so a later genuine disconnect locks normally. */
+        atomic_store(&host->lock_suppress, false);
     }
 }
 

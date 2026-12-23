@@ -41,6 +41,12 @@ bool tr_lock_select_command(const char *override, bool has_omarchy, bool has_log
    sampled when the state machine was armed. */
 bool tr_lock_should_fire(tr_lock_mode_t mode, bool locked_at_arm);
 
+/* Pure: whether the disconnect-lock group is active. Before the group is armed,
+   activity follows an actually-connected session; once armed, it follows session
+   presence (any slot or pending offer), so a replacement or a transient RTC drop
+   cannot look like the group ending. */
+bool tr_lock_group_active(bool armed, bool connected, bool present);
+
 /* Debounced "≥1 connected → 0 connected" arm/fire state machine, driven one
    tick per reaper pass. Owned by the reaper thread; start zero-initialised. */
 typedef struct {

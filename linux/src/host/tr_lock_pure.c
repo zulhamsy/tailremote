@@ -68,6 +68,14 @@ bool tr_lock_needs_snapshot(const tr_lock_state_t *st, tr_lock_mode_t mode,
     return st && mode == TR_LOCK_RESTORE && !st->was_any && any_connected;
 }
 
+bool tr_lock_group_active(bool armed, bool connected, bool present) {
+    /* Unarmed: only an actually-connected session counts, so a published but
+       never-established (or in-flight offer) cannot arm the group. Armed: any
+       presence counts, so a 1->1 replacement or a transient RTC drop cannot read
+       as the group ending. */
+    return armed ? present : connected;
+}
+
 tr_lock_action_t tr_lock_step(tr_lock_state_t *st, tr_lock_mode_t mode,
                               bool any_connected, uint64_t now_ms,
                               uint64_t debounce_ms, bool locked_now) {

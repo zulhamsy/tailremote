@@ -63,6 +63,21 @@ static void test_needs_snapshot(void) {
     assert(!tr_lock_needs_snapshot(&st, TR_LOCK_RESTORE, true));
 }
 
+static void test_group_active(void) {
+    /* Unarmed: only an actually-connected session counts. A published-but-never-
+       connected slot or an in-flight offer (present, not connected) does not arm. */
+    assert(!tr_lock_group_active(false, false, true));
+    assert(tr_lock_group_active(false, true, true));
+    assert(!tr_lock_group_active(false, false, false));
+    assert(tr_lock_group_active(false, true, false)); /* connected implies present anyway */
+    /* Armed: presence governs, so a replacement or a transient RTC drop (present,
+       not connected) still reads as the group being active. */
+    assert(tr_lock_group_active(true, false, true));
+    assert(tr_lock_group_active(true, true, true));
+    assert(!tr_lock_group_active(true, false, false));
+    assert(!tr_lock_group_active(true, true, false)); /* connected implies present anyway */
+}
+
 /* Drive a host locked at connect for `mode` and assert the fire decision after
    the debounce window elapses. */
 static void test_restore_locked_fires_after_debounce(void) {
@@ -187,6 +202,7 @@ int main(void) {
     test_select_command();
     test_should_fire();
     test_needs_snapshot();
+    test_group_active();
     test_restore_locked_fires_after_debounce();
     test_restore_unlocked_never_locks();
     test_always_and_off();

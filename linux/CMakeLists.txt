@@ -137,6 +137,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_privacy.c
   src/host/tr_privacy_text.c
   src/host/tr_lock_pure.c
+  src/host/tr_lock.c
   src/host/tr_privacy_hypr.c
   src/host/tr_input_guard.c
   src/host/tr_host_http.c

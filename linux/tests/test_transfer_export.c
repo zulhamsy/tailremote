@@ -42,6 +42,10 @@ static uint8_t *encode_frame(tr_transfer_t *t, const char *mime, const char *dat
     return tr_transfer_encode_clipboard(t, mime, (const uint8_t *)data, strlen(data), len);
 }
 
+#ifdef TR_TEST_CLIPBOARD_POLL
+void test_clipboard_poll(const char *dir);
+#endif
+
 int main(void) {
     char dir[] = "/tmp/tr-export-XXXXXX";
     assert(mkdtemp(dir));
@@ -97,6 +101,9 @@ int main(void) {
     assert(len == 1 && frame[0] == 0x15); free(frame);
     tr_transfer_destroy(t);
     unlink(path);
+#ifdef TR_TEST_CLIPBOARD_POLL
+    test_clipboard_poll(dir);
+#endif
     char cleanup[1200];
     snprintf(cleanup, sizeof(cleanup), "%s/.cache/tailremote/drops", dir); rmdir(cleanup);
     snprintf(cleanup, sizeof(cleanup), "%s/.cache/tailremote", dir); rmdir(cleanup);

@@ -538,6 +538,146 @@ static void test_rfc3711_known_answer_vector(void)
     tailrtc_srtp_destroy(rx);
 }
 
+static void test_srtp_multi_packet_fresh_reference(void)
+{
+    static const uint8_t master_key_salt[30] = {
+        0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0,
+        0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE, 0x41, 0x39,
+        0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB,
+        0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6
+    };
+    const uint8_t *master_key = master_key_salt;
+    const uint8_t *master_salt = master_key_salt + 16;
+
+    uint8_t zeros[20];
+    memset(zeros, 0, sizeof(zeros));
+    uint8_t rtp_k_e[16], rtp_k_a[20], rtp_k_s[14];
+    uint8_t rtcp_k_e[16], rtcp_k_a[20], rtcp_k_s[14];
+    const uint8_t labels[6] = { 0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u };
+    uint8_t *outs[6] = { rtp_k_e, rtp_k_a, rtp_k_s, rtcp_k_e, rtcp_k_a, rtcp_k_s };
+    const size_t lens[6] = { 16u, 20u, 14u, 16u, 20u, 14u };
+    for (int i = 0; i < 6; i++) {
+        uint8_t kdf_iv[16];
+        memcpy(kdf_iv, master_salt, 14);
+        kdf_iv[7] ^= labels[i];
+        kdf_iv[14] = 0;
+        kdf_iv[15] = 0;
+        test_aes128_ctr(master_key, kdf_iv, zeros, outs[i], lens[i]);
+    }
+
+    tailrtc_srtp_keys_t keys;
+    memset(&keys, 0, sizeof(keys));
+    memcpy(keys.local_key, master_key_salt, 30);
+    keys.local_key_len = 30;
+    memcpy(keys.remote_key, master_key_salt, 30);
+    keys.remote_key_len = 30;
+
+    tailrtc_srtp_t *tx = tailrtc_srtp_create(&keys);
+    tailrtc_srtp_t *rx = tailrtc_srtp_create(&keys);
+    CHECK(tx != NULL && rx != NULL);
+
+    const uint32_t ssrc = 0xCAFEBABEu;
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint16_t seq = (uint16_t)(65530u + i);
+        uint32_t roc = (i >= 6u) ? 1u : 0u;
+        uint8_t payload[24];
+        for (size_t j = 0; j < sizeof(payload); j++) {
+            payload[j] = (uint8_t)((i * 31u + j * 7u + 3u) & 0xFFu);
+        }
+        uint8_t pkt[128], expected[128];
+        int len = build_rtp_packet(pkt, ssrc, seq, 90000u + i * 3000u, 0, 0, payload, sizeof(payload));
+        CHECK(len == 12 + (int)sizeof(payload));
+        memcpy(expected, pkt, (size_t)len);
+
+        uint64_t index = ((uint64_t)roc << 16) | seq;
+        uint8_t iv[16];
+        memcpy(iv, rtp_k_s, 14);
+        iv[14] = 0; iv[15] = 0;
+        iv[4] ^= (uint8_t)(ssrc >> 24); iv[5] ^= (uint8_t)(ssrc >> 16);
+        iv[6] ^= (uint8_t)(ssrc >> 8);  iv[7] ^= (uint8_t)ssrc;
+        iv[8]  ^= (uint8_t)(index >> 40); iv[9]  ^= (uint8_t)(index >> 32);
+        iv[10] ^= (uint8_t)(index >> 24); iv[11] ^= (uint8_t)(index >> 16);
+        iv[12] ^= (uint8_t)(index >> 8);  iv[13] ^= (uint8_t)index;
+        test_aes128_ctr(rtp_k_e, iv, expected + 12, expected + 12, sizeof(payload));
+
+        uint8_t auth_in[132];
+        memcpy(auth_in, expected, (size_t)len);
+        auth_in[len + 0] = (uint8_t)(roc >> 24);
+        auth_in[len + 1] = (uint8_t)(roc >> 16);
+        auth_in[len + 2] = (uint8_t)(roc >> 8);
+        auth_in[len + 3] = (uint8_t)roc;
+        uint8_t digest[20];
+        CHECK(tailrtc_hmac_sha1(rtp_k_a, sizeof(rtp_k_a), auth_in, (size_t)len + 4u, digest) == 0);
+        memcpy(expected + len, digest, 10);
+
+        CHECK(tailrtc_srtp_protect_rtp(tx, pkt, &len, (int)sizeof(pkt)) == 0);
+        CHECK(len == 12 + (int)sizeof(payload) + 10);
+        CHECK(memcmp(pkt, expected, (size_t)len) == 0);
+
+        if (i == 5u) {
+            uint8_t bad[128];
+            int bad_len = len;
+            memcpy(bad, pkt, (size_t)len);
+            bad[bad_len - 1] ^= 0x55u;
+            CHECK(tailrtc_srtp_unprotect_rtp(rx, bad, &bad_len) < 0);
+        }
+
+        CHECK(tailrtc_srtp_unprotect_rtp(rx, pkt, &len) == 0);
+        CHECK(len == 12 + (int)sizeof(payload));
+        CHECK(memcmp(pkt + 12, payload, sizeof(payload)) == 0);
+    }
+
+    for (uint32_t i = 0; i < 16u; i++) {
+        uint8_t pkt[128], orig[128], expected[128];
+        memset(pkt, 0, sizeof(pkt));
+        pkt[0] = 0x80u; pkt[1] = 200u; pkt[2] = 0u; pkt[3] = 6u;
+        pkt[4] = (uint8_t)(ssrc >> 24); pkt[5] = (uint8_t)(ssrc >> 16);
+        pkt[6] = (uint8_t)(ssrc >> 8);  pkt[7] = (uint8_t)ssrc;
+        for (size_t j = 8; j < 28u; j++) {
+            pkt[j] = (uint8_t)((i * 19u + j * 11u + 5u) & 0xFFu);
+        }
+        int len = 28;
+        memcpy(orig, pkt, (size_t)len);
+        memcpy(expected, pkt, (size_t)len);
+
+        uint8_t iv[16];
+        memcpy(iv, rtcp_k_s, 14);
+        iv[14] = 0; iv[15] = 0;
+        iv[4] ^= (uint8_t)(ssrc >> 24); iv[5] ^= (uint8_t)(ssrc >> 16);
+        iv[6] ^= (uint8_t)(ssrc >> 8);  iv[7] ^= (uint8_t)ssrc;
+        iv[10] ^= (uint8_t)(i >> 24);   iv[11] ^= (uint8_t)(i >> 16);
+        iv[12] ^= (uint8_t)(i >> 8);    iv[13] ^= (uint8_t)i;
+        test_aes128_ctr(rtcp_k_e, iv, expected + 8, expected + 8, 20u);
+
+        uint32_t idx_word = 0x80000000u | i;
+        expected[28] = (uint8_t)(idx_word >> 24);
+        expected[29] = (uint8_t)(idx_word >> 16);
+        expected[30] = (uint8_t)(idx_word >> 8);
+        expected[31] = (uint8_t)idx_word;
+        uint8_t digest[20];
+        CHECK(tailrtc_hmac_sha1(rtcp_k_a, sizeof(rtcp_k_a), expected, 32u, digest) == 0);
+        memcpy(expected + 32, digest, 10);
+
+        CHECK(tailrtc_srtp_protect_rtcp(tx, pkt, &len, (int)sizeof(pkt)) == 0);
+        CHECK(len == 42);
+        CHECK(memcmp(pkt, expected, 42) == 0);
+
+        if (i == 5u) {
+            uint8_t bad[128];
+            int bad_len = len;
+            memcpy(bad, pkt, (size_t)len);
+            bad[bad_len - 1] ^= 0xAAu;
+            CHECK(tailrtc_srtp_unprotect_rtcp(rx, bad, &bad_len) < 0);
+        }
+
+        CHECK(tailrtc_srtp_unprotect_rtcp(rx, pkt, &len) == 0);
+        CHECK(len == 28 && memcmp(pkt, orig, 28) == 0);
+    }
+
+    tailrtc_srtp_destroy(tx);
+    tailrtc_srtp_destroy(rx);
+}
+
 static void test_srtp_rfc3711_edge_cases(const tailrtc_srtp_keys_t *tx_keys,
                                          const tailrtc_srtp_keys_t *rx_keys)
 {
@@ -1010,6 +1150,7 @@ int main(void)
 
     /* 5. RFC 3711 Appendix B.3 KDF + SRTP known-answer vector */
     test_rfc3711_known_answer_vector();
+    test_srtp_multi_packet_fresh_reference();
 
     /* 6. RFC 3711 SRTP/SRTCP comprehensive edge cases */
     test_srtp_rfc3711_edge_cases(&server_keys, &client_keys);

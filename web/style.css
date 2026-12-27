@@ -221,12 +221,25 @@ body.view-mode {
   border-color: rgba(248, 113, 113, 0.32);
   color: #f87171;
 }
-.connectionBadge .alertIcon {
+.connectionBadge .alertIcon,
+.connectionBadge .playIcon {
   display: none;
   width: 22px;
   height: 22px;
 }
+.connectionBadge .playIcon {
+  color: #60a5fa;
+}
 #connection.failed .connectionBadge .alertIcon {
+  display: block;
+}
+#connection.resume-needed {
+  cursor: pointer;
+}
+#connection.resume-needed .spinner {
+  display: none;
+}
+#connection.resume-needed .connectionBadge .playIcon {
   display: block;
 }
 .spinner {
@@ -318,7 +331,7 @@ body.view-mode {
 .connectionActions:not(:has(> :not([hidden]))) {
   display: none;
 }
-#connection :is(#reconnect, #switchDirection) {
+#connection :is(#resumeVideo, #reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button) {
   background: #2563eb;
   border-color: #3b82f6;
   color: #ffffff;
@@ -327,7 +340,7 @@ body.view-mode {
   font-weight: 600;
   border-radius: 999px;
 }
-#connection :is(#reconnect, #switchDirection):hover {
+#connection :is(#resumeVideo, #reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button):hover {
   background: #1d4ed8;
   border-color: #60a5fa;
 }

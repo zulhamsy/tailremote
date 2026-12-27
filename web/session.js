@@ -11,7 +11,7 @@ import {
   resolveSlowConnectActions,
   setTouchCursorShape,
 } from './overlay.js';
-import { createPresentationWatchdog } from './presentation-watchdog.js';
+import { createPresentationWatchdog, createVideoPlaybackController } from './presentation-watchdog.js';
 
 const AUTO_RECONNECT_DELAYS = [250, 500, 1000, 2000, 3500, 5000];
 const AUTO_RECONNECT_STEADY_DELAY_MS = 5000;
@@ -229,6 +229,8 @@ export function initSession({
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
     if (session === current) {
+      ov()?.resetHud();
+      ov()?.clearPlaybackResume?.();
       clearTimeout(pauseResumeTimer);
       pauseResumeTimer = null;
       pauseResumeAttempts = 0;
@@ -244,6 +246,7 @@ export function initSession({
 
   function stopSession({ deleteRemote = true } = {}) {
     ov()?.clearSlowConnect();
+    ov()?.clearPlaybackResume?.();
     clearAutoReconnect(true);
     clearFirstFrameWatchdog(current, true);
     clearTimeout(foregroundWatchdog);
@@ -384,18 +387,18 @@ export function initSession({
         if (video.srcObject === stream && video.videoWidth > 0) markFirstFrameReady();
       };
       const scheduleFirstFrameWatchdog = () => {
-        if (firstFrameReady || session.firstFrameTimer || current !== session ||
+        if (firstFrameReady || playback.isBlocked() || session.firstFrameTimer || current !== session ||
             document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
         session.firstFrameTimer = setTimeout(async () => {
           session.firstFrameTimer = null;
-          if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+          if (current !== session || firstFrameReady || playback.isBlocked() || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
           if (isStreamReady()) {
             markFirstFrameReady();
             ensureVideoPlaying();
             return;
           }
           const diagBefore = await readSessionVideoDiag(pc);
-          if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+          if (current !== session || firstFrameReady || playback.isBlocked() || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
           const keyframeRequested = (!diagBefore || !diagBefore.framesDecoded) &&
             Boolean(session.sendRaw('request-keyframe'));
           if (!keyframeRequested && (!diagBefore || !diagBefore.framesDecoded) && channel.readyState !== 'open') {
@@ -407,14 +410,14 @@ export function initSession({
           const retryWaitMs = 2500 + startupRecoveryAttempts * 2000;
           session.firstFrameTimer = setTimeout(async () => {
             session.firstFrameTimer = null;
-            if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (current !== session || firstFrameReady || playback.isBlocked() || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
             if (isStreamReady()) {
               markFirstFrameReady();
               ensureVideoPlaying();
               return;
             }
             const diagAfter = await readSessionVideoDiag(pc);
-            if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (current !== session || firstFrameReady || playback.isBlocked() || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
             const hostCodecs = Array.isArray(getHost()?.codecs) ? getHost().codecs : [];
             const hostSupportsH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
             if (hevcTracker.record({
@@ -476,39 +479,30 @@ export function initSession({
         video.onloadeddata = null;
         markFirstFrameReady();
       };
-      let autoplayBlocked = false;
-      const ensureVideoPlaying = () => {
-        if (current !== session || video.srcObject !== stream) return;
-        video.muted = autoplayBlocked || !getPrefs()?.audio;
-        refreshSound();
-        video.play().catch(() => {
-          if (current === session && !video.muted) {
-            autoplayBlocked = true;
-            video.muted = true;
-            refreshSound();
-            video.play().catch(() => {});
-          }
+      const showPlaybackResumePrompt = () => {
+        clearFirstFrameWatchdog(session, false);
+        ov()?.showPlaybackResume(() => {
+          if (current !== session) return;
+          playback.play(true);
+          ov()?.startSlowConnectDiag(session);
+          scheduleFirstFrameWatchdog();
         });
       };
-      session.resumeVideo = ensureVideoPlaying;
-      session.applyAudio = () => {
-        autoplayBlocked = false;
-        ensureVideoPlaying();
-        refreshSound();
-      };
-      session.tryAutoUnmute = () => {
-        if (!autoplayBlocked || current !== session || !getPrefs()?.audio || !video.muted || !video.srcObject) return;
-        autoplayBlocked = false;
-        video.muted = false;
-        refreshSound();
-        video.play().catch(() => {
-          if (current === session) {
-            autoplayBlocked = true;
-            video.muted = true;
-            refreshSound();
-          }
-        });
-      };
+      const playback = createVideoPlaybackController({
+        video,
+        stream,
+        isActive: () => current === session,
+        isSuppressed: () => Boolean(ov()?.hostUpdating),
+        wantsAudio: () => Boolean(getPrefs()?.audio),
+        refreshSound,
+        onBlocked: showPlaybackResumePrompt,
+      });
+      const ensureVideoPlaying = playback.play;
+      session.resumeVideo = playback.play;
+      session.isPlaybackBlocked = playback.isBlocked;
+      session.isPlayInFlight = playback.isPlayInFlight;
+      session.applyAudio = playback.applyAudio;
+      session.tryAutoUnmute = playback.tryAutoUnmute;
       const jb = createJitterBufferController(pc, () => current === session);
       session.stopJb = jb.stop;
       const presentationWatchdog = createPresentationWatchdog({
@@ -526,7 +520,10 @@ export function initSession({
       session.stopPresentationWatchdog = presentationWatchdog.stop;
       session.resetPresentationWatchdog = presentationWatchdog.reset;
       session.onPresentationPause = presentationWatchdog.onPause;
-      session.onPresentationPlaying = presentationWatchdog.onPlaying;
+      session.onPresentationPlaying = () => {
+        playback.onPlaying();
+        presentationWatchdog.onPlaying();
+      };
       pc.ontrack = ({ track, receiver }) => {
         if (current !== session) return;
         stream.addTrack(track);
@@ -551,7 +548,8 @@ export function initSession({
         if (pc.connectionState === 'connected') {
           clearAutoReconnect(true);
           if (!video.srcObject && stream.getVideoTracks().length > 0) video.srcObject = stream;
-          ensureVideoPlaying();
+          if (playback.isBlocked() && video.paused) showPlaybackResumePrompt();
+          else ensureVideoPlaying();
           scheduleFirstFrameWatchdog();
           scheduleHide();
           jb.start();
@@ -666,10 +664,10 @@ export function initSession({
 
   const unlockAutoplayAudio = () => {
     current?.tryAutoUnmute?.();
-    if (current?.pc?.connectionState === 'connected' && video.paused && video.srcObject) {
+    if (current?.pc?.connectionState === 'connected' && video.paused && video.srcObject && !current.isPlaybackBlocked?.()) {
       clearTimeout(pauseResumeTimer);
       pauseResumeAttempts = 0;
-      current.resumeVideo?.();
+      current.resumeVideo?.(true);
     }
   };
   stage.addEventListener('pointerdown', unlockAutoplayAudio, { capture: true, passive: true });
@@ -704,6 +702,7 @@ export function initSession({
     }
     clearTimeout(connectOverlayTimer);
     ov()?.clearSlowConnect();
+    ov()?.clearPlaybackResume?.();
     $('connection').hidden = true;
     refreshSound();
     if (!panel.open) stage.focus({ preventScroll: true });
@@ -744,7 +743,7 @@ export function initSession({
         readSessionVideoDiag(session.pc).then((before) => {
           if (before?.framesDecoded == null || current !== session) return;
           foregroundWatchdog = setTimeout(async () => {
-            if (current !== session || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (current !== session || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect || session.isPlaybackBlocked?.()) return;
             const after = await readSessionVideoDiag(session.pc);
             if (current !== session || document.visibilityState !== 'visible') return;
             if (after?.framesDecoded != null && after.framesDecoded <= before.framesDecoded) {

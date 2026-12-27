@@ -265,9 +265,12 @@ tr_transfer_t *tr_transfer_create(void) {
 void tr_transfer_destroy(tr_transfer_t *t) {
     if (!t) return;
     pthread_mutex_lock(&t->mu);
+    void (*detach)(struct tr_transfer *) = t->clip_detach;
+    t->clip_detach = NULL;
     t->monitor_stop = true;
     pthread_cond_signal(&t->clip_cv);
     pthread_mutex_unlock(&t->mu);
+    if (detach) detach(t);
     if (t->monitor_started) pthread_join(t->clip_thread, NULL);
     pthread_cond_destroy(&t->clip_cv);
     pthread_mutex_destroy(&t->clip_mu);

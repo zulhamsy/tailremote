@@ -1,6 +1,8 @@
 #pragma once
 
 #include "tr_portal_session.h"
+#include "portal/tr_portal_clipboard.h"
+#include "tr_capture.h"
 #include "input/tr_input_xkb.h"
 
 #include <pthread.h>
@@ -14,6 +16,7 @@
 #define TR_PORTAL_PATH       "/org/freedesktop/portal/desktop"
 #define TR_PORTAL_IFACE_RD   "org.freedesktop.portal.RemoteDesktop"
 #define TR_PORTAL_IFACE_SC   "org.freedesktop.portal.ScreenCast"
+#define TR_PORTAL_IFACE_CLIP "org.freedesktop.portal.Clipboard"
 #define TR_PORTAL_IFACE_REQ  "org.freedesktop.portal.Request"
 #define TR_PORTAL_IFACE_SESS "org.freedesktop.portal.Session"
 
@@ -67,6 +70,7 @@ struct tr_portal_session {
     bool monitor_started;
     bool monitor_joined;
     atomic_bool monitor_stop;
+    tr_portal_clip_t *clip;
 #ifdef TAILREMOTE_HAS_SDBUS
     sd_bus *bus;
     sd_bus_slot *closed_slot;
@@ -92,8 +96,12 @@ int tr_portal_match_output(const tr_portal_output_info_t *outputs,
                            int32_t pos_y);
 
 bool tr_portal_token_load_at(const char *path, char *out, size_t cap);
+bool tr_portal_token_load_at_ex(const char *path, char *out, size_t cap, bool *clipboard_prompted_out);
 bool tr_portal_token_save_at(const char *path, const char *token);
+bool tr_portal_token_save_at_ex(const char *path, const char *token, bool clipboard_prompted);
 void tr_portal_token_clear_at(const char *path);
+bool tr_portal_virtual_token_load_ex(char *out, size_t cap, bool *clipboard_prompted_out);
+bool tr_portal_virtual_token_save_ex(const char *token, bool clipboard_prompted);
 
 void tr_portal_monitor_start(tr_portal_session_t *ps);
 void tr_portal_monitor_wake(tr_portal_session_t *ps);

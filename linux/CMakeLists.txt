@@ -156,6 +156,8 @@ set(TR_LINUX_SOURCES
   src/capture/tr_capture_wayland.c
   src/capture/tr_capture_wayland_dmabuf.c
   src/capture/tr_portal_session.c
+  src/capture/portal/tr_portal_clipboard.c
+  src/capture/portal/tr_portal_clipboard_io.c
   src/capture/tr_portal_virtual.c
   src/capture/tr_portal_monitor.c
   src/capture/tr_portal_eis.c
@@ -663,6 +665,8 @@ if(BUILD_TESTING)
   add_executable(test_portal_pipewire
     tests/test_portal_pipewire.c
     src/capture/tr_portal_session.c
+    src/capture/portal/tr_portal_clipboard.c
+    src/capture/portal/tr_portal_clipboard_io.c
     src/capture/tr_portal_virtual.c
     src/capture/tr_portal_monitor.c
     src/capture/tr_portal_eis.c
@@ -671,6 +675,7 @@ if(BUILD_TESTING)
     src/capture/tr_capture_pipewire_cursor.c
     src/input/tr_input_portal.c
     src/input/tr_input_xkb.c
+    src/tr_clipboard_wayland.c
     src/tr_settings.c
     src/tr_json.c
     src/tr_proc.c

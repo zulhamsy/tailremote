@@ -35,6 +35,7 @@ struct tr_transfer {
     size_t clip_frame_len;
     tr_clipboard_event_cb clip_cb;
     void *clip_ctx;
+    void (*clip_detach)(struct tr_transfer *t);
     uint8_t *clip_data;
     size_t clip_len;
     char clip_mime[128];

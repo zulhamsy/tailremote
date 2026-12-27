@@ -63,12 +63,30 @@ void tr_input_release_all(tr_input_t *in);
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
 
+typedef struct tr_clipboard_backend {
+    bool (*is_active)(void *ctx);
+    int  (*read)(void *ctx, char *mime_out, size_t mime_cap,
+                 uint8_t **data_out, size_t *len_out, bool *is_empty_out);
+    int  (*write)(void *ctx, const char *mime, const uint8_t *data, size_t len);
+    int  (*write_html)(void *ctx, const char *html, size_t html_len,
+                       const char *fallback_text, size_t text_len);
+} tr_clipboard_backend_t;
+
+void tr_clipboard_set_backend(const tr_clipboard_backend_t *ops, void *ctx);
+bool tr_clipboard_has_event_backend(void);
+void tr_clipboard_set_change_cb(void (*cb)(void *ctx), void *ctx);
+void tr_clipboard_clear_change_cb(void (*cb)(void *ctx), void *ctx);
+void tr_clipboard_notify_changed(void);
 bool tr_clipboard_can_poll(void);
 
-/* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1.
+/* Rich clipboard via portal Clipboard or ext-data-control-v1 / zwlr-data-control-v1.
  * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */
 int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out);
+int tr_clipboard_read_ex(char *mime_out, size_t mime_cap, uint8_t **data_out,
+                         size_t *len_out, bool *is_empty_out);
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len);
+int tr_clipboard_write_html(const char *html, size_t html_len,
+                            const char *fallback_text, size_t text_len);
 
 /* Dynamic drag-drop target probe (Phase 2) via hyprctl clients + /proc/<pid>/cwd. */
 int tr_drop_target_probe(double norm_x, double norm_y, const char *display_id,

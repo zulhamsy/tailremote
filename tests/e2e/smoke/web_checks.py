@@ -454,6 +454,11 @@ def run_direct_touch_pan_and_drag_check(
             lambda: cdp.evaluate("!document.getElementById('touchCursor').hidden", sid),
             "Timed out waiting for touchCursor before switching to Direct mode",
         )
+        def touch(kind: str, pts: list[dict[str, int]]) -> None:
+            cdp.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts}, session_id=sid)
+
+        from .web_touch_checks import run_touch_click_checks
+        run_touch_click_checks(cdp, sid, touch, "trackpad")
         cdp.evaluate("document.getElementById('mouseButton').click()", sid)
         wait_until(
             lambda: cdp.evaluate(
@@ -469,9 +474,7 @@ def run_direct_touch_pan_and_drag_check(
                 sid,
             )
 
-        def touch(kind: str, pts: list[dict[str, int]]) -> None:
-            cdp.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts}, session_id=sid)
-
+        run_touch_click_checks(cdp, sid, touch, "direct")
         base_rect = video_rect()
         touch("touchStart", [{"x": 140, "y": 400, "id": 1}])
         touch("touchMove", [{"x": 260, "y": 400, "id": 1}])
@@ -479,6 +482,7 @@ def run_direct_touch_pan_and_drag_check(
         unzoomed_rect = video_rect()
         if abs(unzoomed_rect["left"] - base_rect["left"]) >= 1.0 or abs(unzoomed_rect["top"] - base_rect["top"]) >= 1.0:
             raise RuntimeError(f"1x view drifted on swipe: before={base_rect!r} after={unzoomed_rect!r}")
+        cdp.evaluate("window.__directInputEvents = []", sid)
         # Pinch-zoom canvas to >= 1.8x using real 2-finger CDP touch events
         touch("touchStart", [{"x": 170, "y": 400, "id": 1}, {"x": 230, "y": 400, "id": 2}])
         for step in range(1, 7):
@@ -486,6 +490,8 @@ def run_direct_touch_pan_and_drag_check(
             touch("touchMove", [{"x": 170 - dx, "y": 400, "id": 1}, {"x": 230 + dx, "y": 400, "id": 2}])
             time.sleep(0.01)
         touch("touchEnd", [])
+        if cdp.evaluate("window.__directInputEvents.some(e => e.op === 2 || e.op === 3)", sid):
+            raise RuntimeError("Pinch emitted a mouse button event")
         zoomed_rect = video_rect()
         if zoomed_rect["width"] < base_rect["width"] * 1.8:
             raise RuntimeError(f"Pinch zoom did not reach >= 1.8x: base={base_rect!r} zoomed={zoomed_rect!r}")
@@ -549,11 +555,7 @@ def run_direct_touch_pan_and_drag_check(
         cdp.evaluate("window.__directInputEvents = []", sid)
         drag_before = video_rect()
         touch("touchStart", [{"x": 200, "y": 400, "id": 1}])
-        wait_until(
-            lambda: any(e["op"] == 2 for e in cdp.evaluate("window.__directInputEvents", sid)),
-            "Timed out waiting for op=2 down after long-press",
-            timeout=1.2,
-        )
+        time.sleep(.46)
         for step in range(1, 5):
             touch("touchMove", [{"x": 200 + step * 18, "y": 400 + step * 10, "id": 1}])
             time.sleep(0.02)
@@ -601,11 +603,7 @@ def run_direct_touch_pan_and_drag_check(
         # 5) Edge auto-pan during long-press drag near right edge
         cdp.evaluate("window.__directInputEvents = []", sid)
         cdp.call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": 200, "y": 400, "id": 1}]}, session_id=sid)
-        wait_until(
-            lambda: any(e["op"] == 2 for e in cdp.evaluate("window.__directInputEvents", sid)),
-            "Timed out waiting for op=2 before edge auto-pan check",
-            timeout=1.2,
-        )
+        time.sleep(.46)
         edge_x = int(stage_bounds["right"] - 12)
         cdp.call("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": edge_x, "y": 400, "id": 1}]}, session_id=sid)
         edge_before = video_rect()

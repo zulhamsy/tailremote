@@ -508,11 +508,7 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
     time.sleep(0.05)
     cdp.evaluate("window.__directInputEvents = []", sid)
     touch("touchStart", [{"x": 200, "y": 320, "id": 1}])
-    wait_until(
-        lambda: any(e["op"] == 2 for e in cdp.evaluate("window.__directInputEvents", sid)),
-        "Timed out waiting for op=2 on 2nd-touch long press",
-        timeout=1.2,
-    )
+    time.sleep(.46)
     for step in range(1, 5):
         touch("touchMove", [{"x": 200, "y": 320 + step * 16, "id": 1}])
         time.sleep(0.015)
@@ -522,10 +518,14 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
         "Timed out waiting for op=3 on 2nd-touch long press release",
         timeout=1.0,
     )
-    drag_ops = [e["op"] for e in cdp.evaluate("window.__directInputEvents", sid)]
+    events = cdp.evaluate("window.__directInputEvents", sid)
+    buttons = [(e["op"], e["button"]) for e in events if e["op"] in (2, 3)]
+    ops = [e["op"] for e in events]
+    if buttons != [(2, 0), (3, 0)] or 1 not in ops[ops.index(2) + 1:ops.index(3)]:
+        raise RuntimeError(f"Expected a left drag on second-touch long press: {events}")
     drag_after = video_rect()
-    if abs(drag_after["width"] - drag_before["width"]) >= 1.5 or 1 not in drag_ops:
-        raise RuntimeError(f"2nd-touch long-press entered thumb zoom instead of drag: before={drag_before!r} after={drag_after!r} ops={drag_ops!r}")
+    if abs(drag_after["width"] - drag_before["width"]) >= 1.5:
+        raise RuntimeError(f"Second-touch long press zoomed: before={drag_before!r} after={drag_after!r}")
 
     # 4) 2-finger scroll flick emits decaying op=4 wheel frames after touchEnd, and catch-tap brakes it
     cdp.evaluate("window.__directInputEvents = []", sid)

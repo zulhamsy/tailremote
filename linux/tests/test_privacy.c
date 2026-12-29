@@ -1101,7 +1101,8 @@ static void test_new_workspace_on_second_headless(void) {
 }
 
 /* marker map round-trip: save after activation, load into a fresh controller,
-   and get the same monitors and move records back. */
+   and get the same primary, monitor state (mode/scale/block/active) and move
+   records (including the renumbered ws id) back. */
 static void test_marker_map_round_trip(void) {
     char tmpl[] = "/tmp/tr_privacy_mapXXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -1110,10 +1111,20 @@ static void test_marker_map_round_trip(void) {
     snprintf(path, sizeof path, "%s/privacy-active", dir);
 
     reset();
-    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
-    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@144", 5, 4); /* scale 1.25 */
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 2, 1);   /* scale 2.0 */
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@144", 5, 4);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 2, 1);
     add_ws(2, "eDP-1");
     add_ws(3, "DP-2");
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    g_placeholders[g_placeholder_n++] = 711;
+    add_ws(721, "TAILREMOTE-PRIV-2");
+    g_placeholders[g_placeholder_n++] = 721;
+    g_mons[0].active_ws = 2;
+    g_mons[1].active_ws = 3;
+    g_mons[1].focused = true;
+
     tr_privacy_t p;
     tr_privacy_init(&p, &fake_ops);
     char warn[160] = {0};
@@ -1123,10 +1134,93 @@ static void test_marker_map_round_trip(void) {
     tr_privacy_t restored;
     tr_privacy_init(&restored, &fake_ops);
     assert(tr_privacy_marker_load(path, &restored) == 0);
+
+    assert(restored.primary_index == 1);
     assert(restored.monitors_n == 2);
+
     assert(strcmp(restored.monitors[0].physical, "eDP-1") == 0);
+    assert(strcmp(restored.monitors[0].headless, "TAILREMOTE-PRIV-1") == 0);
+    assert(restored.monitors[0].width == 1920);
+    assert(restored.monitors[0].height == 1080);
+    assert(restored.monitors[0].fps == 144);
+    assert(restored.monitors[0].scale > 1.24f && restored.monitors[0].scale < 1.26f);
+    assert(restored.monitors[0].active_ws == 2);
+    assert(restored.monitors[0].headless_block == 71);
+
+    assert(strcmp(restored.monitors[1].physical, "DP-2") == 0);
     assert(strcmp(restored.monitors[1].headless, "TAILREMOTE-PRIV-2") == 0);
+    assert(restored.monitors[1].scale > 1.99f && restored.monitors[1].scale < 2.01f);
+    assert(restored.monitors[1].active_ws == 3);
+    assert(restored.monitors[1].headless_block == 72);
+
+    /* every move record field round-trips, including the renumbered id */
     assert(restored.moved_n == 2);
+    assert(restored.moved[0].ws == 712 && restored.moved[0].orig_id == 2);
+    assert(strcmp(restored.moved[0].from, "eDP-1") == 0);
+    assert(strcmp(restored.moved[0].headless, "TAILREMOTE-PRIV-1") == 0);
+    assert(restored.moved[1].ws == 723 && restored.moved[1].orig_id == 3);
+    assert(strcmp(restored.moved[1].from, "DP-2") == 0);
+    assert(strcmp(restored.moved[1].headless, "TAILREMOTE-PRIV-2") == 0);
+
+    remove(path);
+    rmdir(dir);
+}
+
+/* save → load → recover: workspaces return to their exact original monitors
+   and ids after a crash, via the persisted map (not the empty-history
+   fallback). Swapping ws/orig_id in `mov` serialization must fail this. */
+static void test_recover_exact_restore_from_map(void) {
+    char tmpl[] = "/tmp/tr_privacy_mapXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1");
+    add_ws(2, "eDP-1");
+    add_ws(11, "DP-2");
+    add_ws(12, "DP-2");
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    g_placeholders[g_placeholder_n++] = 711;
+    add_ws(721, "TAILREMOTE-PRIV-2");
+    g_placeholders[g_placeholder_n++] = 721;
+    g_mons[0].active_ws = 1;
+    g_mons[1].active_ws = 11;
+    g_mons[1].focused = true;
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_marker_save(path, &p) == 0);
+
+    /* crash: a fresh controller reloads the map, then recovers */
+    tr_privacy_t restored;
+    tr_privacy_init(&restored, &fake_ops);
+    assert(tr_privacy_marker_load(path, &restored) == 0);
+    assert(restored.primary_index == 1);
+    assert(restored.monitors_n == 2);
+    assert(strcmp(restored.monitors[0].headless, "TAILREMOTE-PRIV-1") == 0);
+    assert(strcmp(restored.monitors[1].headless, "TAILREMOTE-PRIV-2") == 0);
+
+    assert(tr_privacy_recover(&restored, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+
+    /* every workspace is back on its exact original monitor with its exact id */
+    bool e1 = false, e2 = false, d11 = false, d12 = false;
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == 1 && !strcmp(g_ws[i].monitor, "eDP-1")) e1 = true;
+        if (g_ws[i].id == 2 && !strcmp(g_ws[i].monitor, "eDP-1")) e2 = true;
+        if (g_ws[i].id == 11 && !strcmp(g_ws[i].monitor, "DP-2")) d11 = true;
+        if (g_ws[i].id == 12 && !strcmp(g_ws[i].monitor, "DP-2")) d12 = true;
+    }
+    assert(e1 && e2 && d11 && d12);
+
     remove(path);
     rmdir(dir);
 }
@@ -1197,6 +1291,7 @@ int main(void) {
     test_rollback_second_monitor_move();
     test_new_workspace_on_second_headless();
     test_marker_map_round_trip();
+    test_recover_exact_restore_from_map();
     test_recover_all_prefix_headlesses();
     test_recover_multiple_headlesses();
     puts("ok");

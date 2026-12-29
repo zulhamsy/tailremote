@@ -216,6 +216,7 @@ In `linux/src/host/tr_privacy.c`:
 - `tr_privacy_primary`: bounds-check `primary_index`.
 - Activation: collect indices of non-headless monitors; `primary_index` = index of the `monitor` argument (found among non-headless), else fail "target monitor not found" as today (existing bad-target tests must still pass). For each non-headless monitor (in monitor order) create `privacy_headless_name(count, i, ...)`, record `width/height/fps/scale/active_ws`, then move only that monitor's workspaces (loop `ws[]` where `strcmp(ws[i].monitor, m.name)==0`) onto its headless, recording `moved[].headless`. Adopt block + focus per monitor in Task 4 (for now implement the existing single-headless focus/renumber loop generalized enough to compile and keep `test_renumber_into_headless_block` green, or move focus/renumber into Task 4 — keep this task's tests focused on creation/moves).
 - Keep rollback on `ensure_headless`/move failure: undo all moves since activation start, remove every headless this activation created, unblock input, set `active=false`, warn, return non-zero.
+- Keep the host compiling after the struct change: update `tr_host_privacy_snapshot` in `linux/src/host/tr_host.c` (~line 411) to read `tr_privacy_primary(&host->privacy)` → `monitors[primary_index].headless` instead of the removed `host->privacy.headless`. Task 6 replaces its call sites with the map helpers.
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 

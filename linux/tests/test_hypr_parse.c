@@ -59,9 +59,23 @@ static void test_parse_monitors(void) {
     assert(tr_hypr_parse_monitors(mon, strlen(mon), m, 0) == -1);
 }
 
+static void test_parse_monitors_focused(void) {
+    const char *json =
+        "[{\"name\":\"eDP-1\",\"width\":1920,\"height\":1080,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"focused\":false,\"activeWorkspace\":{\"id\":2}},"
+         "{\"name\":\"DP-2\",\"width\":2560,\"height\":1440,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"focused\":true,\"activeWorkspace\":{\"id\":11}}]";
+    tr_hypr_mon_t m[8];
+    int n = tr_hypr_parse_monitors(json, strlen(json), m, 8);
+    assert(n == 2);
+    assert(m[0].focused == false);
+    assert(m[1].focused == true);
+}
+
 int main(void) {
     test_parse_workspaces();
     test_parse_monitors();
+    test_parse_monitors_focused();
     puts("ok");
     return 0;
 }

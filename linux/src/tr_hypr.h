@@ -36,6 +36,7 @@ typedef struct {
     int  scale_den; /* scale = scale_num / scale_den */
     char mode[32];  /* "<width>x<height>@<refresh>" */
     int  active_ws; /* id of the workspace the monitor is showing, 0 if unknown */
+    bool focused;   /* true when hyprctl reports this monitor focused */
 } tr_hypr_mon_t;
 
 /* Parse `hyprctl -j monitors` JSON into out[0..cap). Returns the number of

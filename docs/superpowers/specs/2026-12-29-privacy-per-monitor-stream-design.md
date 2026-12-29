@@ -278,6 +278,58 @@ injection to headless 2. Nothing new beyond the id resolution above.
   single-monitor path unchanged; rollback on a mid-way failure. Manual Hyprland
   verification with two outputs and `grim -o TAILREMOTE-PRIV-<n>`.
 
+## Review resolutions (builder check)
+
+A reviewer read this document and raised five places that would otherwise be
+guessed. Settled here so the plan can proceed. Where these conflict with an
+earlier section, these win. Items 1 and 3 are the ones most worth a second look.
+
+1. **Crash/restart recovery of origin (my call).** An empty crash marker carries
+   no map, so after a crash recovery could not restore the right monitor or the
+   original ids — the anti-goal would be unachievable. Decision: the marker
+   becomes a small JSON map, written at activation *before* mutating anything and
+   removed on a clean release, holding per privacy output `{physical, headless}`
+   and each moved workspace's `{ws_now, orig_id, from}`. Recovery reads it and
+   restores exactly. When the marker is missing or unreadable (e.g. an older
+   host), recovery falls back to naming/block reconstruction (headless
+   `-PRIV-<n>` → n-th non-headless monitor; original id from the block math) and
+   still never destroys an output that holds work.
+
+2. **Client-facing label, and privacy rows in client paths (my call).**
+   `tr_hypr_mon_t` carries no description, so `surface_name` comes from the
+   physical monitor's entry in `tr_capture_list_displays` (its `name` is the
+   hyprctl description, else the monitor name); the host can still list
+   physicals internally while withholding them from the client. Privacy rows are
+   marked `privacyMonitor: true`. Because they are headless, `isVirtual: true`
+   would otherwise drag them into existing client paths: `selectDisplay` would
+   POST a viewer-aspect `/api/displays/{id}/mode` resize, and the panel would
+   offer a "remove virtual display" button (the host already 409s). Decision:
+   exclude privacy rows from both client paths (no viewer-aspect resize, no
+   remove), and have the host refuse mode changes on a privacy headless. This is
+   required so selecting a monitor never resizes the streamed headless away from
+   the source mode.
+
+3. **Other headless displays while privacy is active (my call).** The list keeps
+   the privacy-monitor rows and any user-created virtual displays, and excludes
+   the host's internal capture headless. Physical outputs stay withheld. Only the
+   privacy rows are special-cased in the client.
+
+4. **Per-headless Omarchy blocks and collisions (my call).** Isolation does not
+   depend on renumbering — separate outputs already give "no cross-monitor
+   mixing"; renumbering only affects `Super+N` reachability. Decision: learn each
+   headless's block from its placeholder as today and require the learned blocks
+   to be distinct. If two outputs collide on a block (or the per-monitor config is
+   absent, block 0), skip renumbering for the colliding output and keep its ids,
+   with a logged warning — nothing to restore, so the anti-goal holds. Exact
+   block-distinctness on a two-headless Omarchy host is to be verified during
+   implementation.
+
+5. **Determining the focused source monitor for `primary` (my call).** Read the
+   `focused` flag from the monitor list the capture layer already uses
+   (`tr_capture_displays.c` reads hyprctl's `focused` into `primary`); the privacy
+   ops gain the same signal. Fallback when no monitor is focused or sessions are
+   ambiguous: the first non-headless monitor.
+
 ## Size
 
 A project: Linux/Hyprland host code (privacy controller, status JSON, offer,

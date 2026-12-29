@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* ---- fake compositor state ------------------------------------------------ */
@@ -449,8 +450,9 @@ static void test_rollback_move_failure(void) {
     assert(strcmp(g_ws[1].monitor, "eDP-1") == 0);
 }
 
-/* more workspaces than TR_PRIVACY_MAX_MOVED: the overflow triggers a rollback
-   of every already-moved workspace and removes the headless output. */
+/* more workspaces than TR_PRIVACY_MAX_MOVED: planning detects the overflow
+   before mutating any workspace, rolls back the headless output, and leaves
+   everything on the physical monitor. */
 static void test_move_record_overflow_rollback(void) {
     reset();
     add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
@@ -464,8 +466,7 @@ static void test_move_record_overflow_rollback(void) {
     assert(!tr_privacy_is_active(&p));
     assert(warn[0] != '\0');
     assert(g_removed == 1); /* headless rolled back */
-    /* MAX_MOVED forward moves, then MAX_MOVED back */
-    assert(g_moved_n == TR_PRIVACY_MAX_MOVED * 2);
+    assert(g_moved_n == 0); /* complete plan failed before mutating anything */
     for (int i = 0; i < g_ws_n; ++i) assert(strcmp(g_ws[i].monitor, "eDP-1") == 0);
     assert(p.moved_n == 0);
 }
@@ -1256,6 +1257,455 @@ static void test_recover_multiple_headlesses(void) {
     assert(strcmp(g_ws[1].monitor, "eDP-1") == 0);
 }
 
+
+/* failed atomic save must not clobber an existing marker, and a successful save
+   leaves no temp file behind. */
+static void test_marker_atomic_save(void) {
+    char tmpl[] = "/tmp/tr_privacy_atomicXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256], tmp[288];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    p.monitors_n = 1;
+    p.primary_index = 0;
+    snprintf(p.monitors[0].physical, sizeof p.monitors[0].physical, "eDP-1");
+    snprintf(p.monitors[0].headless, sizeof p.monitors[0].headless, "TAILREMOTE-PRIV");
+    p.monitors[0].width = 1920;
+    p.monitors[0].height = 1080;
+    p.monitors[0].fps = 60;
+    p.monitors[0].scale = 1.0f;
+    p.moved_n = 1;
+    p.moved[0].ws = 711;
+    p.moved[0].orig_id = 1;
+    snprintf(p.moved[0].from, sizeof p.moved[0].from, "eDP-1");
+    snprintf(p.moved[0].headless, sizeof p.moved[0].headless, "TAILREMOTE-PRIV");
+    assert(tr_privacy_marker_save(path, &p) == 0);
+    assert(access(tmp, F_OK) != 0); /* temp renamed away */
+
+    /* Make the temp path unopenable (a directory): save must fail and leave the
+       existing marker byte-for-byte loadable. */
+    assert(mkdir(tmp, 0700) == 0);
+    tr_privacy_t other;
+    tr_privacy_init(&other, &fake_ops);
+    other.monitors_n = 1;
+    other.primary_index = 0;
+    snprintf(other.monitors[0].physical, sizeof other.monitors[0].physical, "OTHER");
+    snprintf(other.monitors[0].headless, sizeof other.monitors[0].headless, "TAILREMOTE-PRIV");
+    assert(tr_privacy_marker_save(path, &other) != 0);
+
+    tr_privacy_t loaded;
+    tr_privacy_init(&loaded, &fake_ops);
+    assert(tr_privacy_marker_load(path, &loaded) == 0);
+    assert(loaded.monitors_n == 1);
+    assert(strcmp(loaded.monitors[0].physical, "eDP-1") == 0);
+    assert(loaded.moved_n == 1 && loaded.moved[0].ws == 711 &&
+           loaded.moved[0].orig_id == 1);
+
+    rmdir(tmp);
+    remove(path);
+    rmdir(dir);
+}
+
+/* load rejects malformed headers/lines without touching the caller's controller,
+   and preserves ops + marker path on a successful partial-map load. */
+static void test_marker_load_malformed_and_partial(void) {
+    char tmpl[] = "/tmp/tr_privacy_malformedXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    snprintf(p.monitors[0].physical, sizeof p.monitors[0].physical, "KEEP");
+    p.monitors_n = 1;
+    p.primary_index = 0;
+    tr_privacy_set_marker_path(&p, "/keep/marker/path");
+
+    const char *bad[] = {
+        "v1 \n",
+        "v1\r\n",
+        "v1\nbogus\n",
+        "v1\nmov 1 2 eDP\n",
+        "v1\nmon eDP-1 HEAD 0 71\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        FILE *f = fopen(path, "w");
+        assert(f);
+        assert(fputs(bad[i], f) >= 0);
+        assert(fclose(f) == 0);
+        assert(tr_privacy_marker_load(path, &p) != 0);
+        assert(p.monitors_n == 1);
+        assert(strcmp(p.monitors[0].physical, "KEEP") == 0);
+        assert(strcmp(p.marker_path, "/keep/marker/path") == 0);
+    }
+
+    /* Partial map (monitor entries, no mov lines) is allowed to load. */
+    FILE *f = fopen(path, "w");
+    assert(f);
+    assert(fputs("v1\nmon eDP-1 TAILREMOTE-PRIV-1 0 71 1920 1080 60 1000 1\n"
+                 "primary 0\n", f) >= 0);
+    assert(fclose(f) == 0);
+    tr_privacy_t partial;
+    tr_privacy_init(&partial, &fake_ops);
+    tr_privacy_set_marker_path(&partial, "/keep/marker/path");
+    assert(tr_privacy_marker_load(path, &partial) == 0);
+    assert(partial.monitors_n == 1);
+    assert(strcmp(partial.monitors[0].physical, "eDP-1") == 0);
+    assert(partial.moved_n == 0);
+    assert(strcmp(partial.marker_path, "/keep/marker/path") == 0);
+
+    remove(path);
+    rmdir(dir);
+}
+
+/* activation with a marker path persists the exact post-renumber map
+   automatically; load preserves the marker path. */
+static void test_activation_writes_marker_map(void) {
+    char tmpl[] = "/tmp/tr_privacy_autoXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1");
+    add_ws(2, "eDP-1");
+    add_ws(11, "DP-2");
+    add_ws(12, "DP-2");
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    g_placeholders[g_placeholder_n++] = 711;
+    add_ws(721, "TAILREMOTE-PRIV-2");
+    g_placeholders[g_placeholder_n++] = 721;
+    g_mons[0].active_ws = 1;
+    g_mons[1].active_ws = 11;
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    tr_privacy_set_marker_path(&p, path);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_marker_present(path));
+
+    tr_privacy_t restored;
+    tr_privacy_init(&restored, &fake_ops);
+    tr_privacy_set_marker_path(&restored, "/keep/me");
+    assert(tr_privacy_marker_load(path, &restored) == 0);
+    assert(strcmp(restored.marker_path, "/keep/me") == 0);
+    assert(restored.monitors_n == 2);
+    assert(restored.moved_n == 4);
+    assert(restored.moved[0].ws == 711 && restored.moved[0].orig_id == 1);
+    assert(restored.moved[1].ws == 712 && restored.moved[1].orig_id == 2);
+    assert(restored.moved[2].ws == 721 && restored.moved[2].orig_id == 11);
+    assert(restored.moved[3].ws == 722 && restored.moved[3].orig_id == 12);
+
+    assert(tr_privacy_deactivate(&p) == 0);
+    remove(path);
+    rmdir(dir);
+}
+
+/* unwritable marker path: activation fails before any workspace move, removes
+   the headlesses it created, unblocks input, and leaves the desktop untouched. */
+static void test_activation_marker_failure_rolls_back(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1");
+    add_ws(11, "DP-2");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    tr_privacy_set_marker_path(&p, "/nonexistent-tailremote-dir/x/privacy-active");
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(strstr(warn, "crash marker") != NULL);
+    assert(g_moved_n == 0);
+    assert(g_created == 2 && g_removed == 2); /* created headlesses rolled back */
+    assert(g_block_n == 0);
+    assert(p.moved_n == 0 && p.monitors_n == 0);
+    for (int i = 0; i < g_ws_n; ++i) {
+        assert(strcmp(g_ws[i].monitor, (i == 0) ? "eDP-1" : "DP-2") == 0);
+    }
+}
+
+/* activation failure must not delete a marker retained from an earlier failed
+   recovery when the new attempt did not persist a new map. */
+static void test_activation_failure_keeps_prior_marker(void) {
+    char tmpl[] = "/tmp/tr_privacy_keepXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    tr_privacy_t prior;
+    tr_privacy_init(&prior, &fake_ops);
+    prior.monitors_n = 1;
+    prior.primary_index = 0;
+    snprintf(prior.monitors[0].physical, sizeof prior.monitors[0].physical, "OLD");
+    snprintf(prior.monitors[0].headless, sizeof prior.monitors[0].headless, "TAILREMOTE-PRIV");
+    assert(tr_privacy_marker_save(path, &prior) == 0);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(1, "eDP-1");
+    g_ensure_rc = -1; /* activation fails before the controller saves a map */
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    tr_privacy_set_marker_path(&p, path);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(tr_privacy_marker_present(path));
+    tr_privacy_t loaded;
+    tr_privacy_init(&loaded, &fake_ops);
+    assert(tr_privacy_marker_load(path, &loaded) == 0);
+    assert(strcmp(loaded.monitors[0].physical, "OLD") == 0);
+
+    remove(path);
+    rmdir(dir);
+}
+
+/* a marker written pre-renumber (ws == orig_id records) recovers exact monitor
+   and id, including both pre-renumber and already-renumbered workspace ids. */
+static void test_recover_pre_and_mixed_renumber_map(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "TAILREMOTE-PRIV-1");
+    add_ws(2, "TAILREMOTE-PRIV-1");
+    add_ws(11, "TAILREMOTE-PRIV-2");
+    add_ws(12, "TAILREMOTE-PRIV-2");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    p.monitors_n = 2;
+    p.primary_index = 0;
+    snprintf(p.monitors[0].physical, sizeof p.monitors[0].physical, "eDP-1");
+    snprintf(p.monitors[0].headless, sizeof p.monitors[0].headless, "TAILREMOTE-PRIV-1");
+    snprintf(p.monitors[1].physical, sizeof p.monitors[1].physical, "DP-2");
+    snprintf(p.monitors[1].headless, sizeof p.monitors[1].headless, "TAILREMOTE-PRIV-2");
+    p.moved_n = 4;
+    p.moved[0].ws = 1; p.moved[0].orig_id = 1;
+    snprintf(p.moved[0].from, sizeof p.moved[0].from, "eDP-1");
+    snprintf(p.moved[0].headless, sizeof p.moved[0].headless, "TAILREMOTE-PRIV-1");
+    p.moved[1].ws = 2; p.moved[1].orig_id = 2;
+    snprintf(p.moved[1].from, sizeof p.moved[1].from, "eDP-1");
+    snprintf(p.moved[1].headless, sizeof p.moved[1].headless, "TAILREMOTE-PRIV-1");
+    p.moved[2].ws = 11; p.moved[2].orig_id = 11;
+    snprintf(p.moved[2].from, sizeof p.moved[2].from, "DP-2");
+    snprintf(p.moved[2].headless, sizeof p.moved[2].headless, "TAILREMOTE-PRIV-2");
+    p.moved[3].ws = 12; p.moved[3].orig_id = 12;
+    snprintf(p.moved[3].from, sizeof p.moved[3].from, "DP-2");
+    snprintf(p.moved[3].headless, sizeof p.moved[3].headless, "TAILREMOTE-PRIV-2");
+
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+    bool e1=false,e2=false,d11=false,d12=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==1 && !strcmp(g_ws[i].monitor,"eDP-1")) e1=true;
+        if (g_ws[i].id==2 && !strcmp(g_ws[i].monitor,"eDP-1")) e2=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+        if (g_ws[i].id==12 && !strcmp(g_ws[i].monitor,"DP-2")) d12=true;
+    }
+    assert(e1 && e2 && d11 && d12);
+
+    /* Mixed state: marker has planned post-renumber ids (711,712,721,722) but
+       the crash happened after moving and only part-way through renumbering, so
+       actual workspaces are mostly still at orig_id. Recovery matches ORIG_ID as
+       well as ws. */
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    add_ws(2, "TAILREMOTE-PRIV-1");
+    add_ws(11, "TAILREMOTE-PRIV-2");
+    add_ws(722, "TAILREMOTE-PRIV-2");
+
+    tr_privacy_init(&p, &fake_ops);
+    p.monitors_n = 2;
+    p.primary_index = 0;
+    snprintf(p.monitors[0].physical, sizeof p.monitors[0].physical, "eDP-1");
+    snprintf(p.monitors[0].headless, sizeof p.monitors[0].headless, "TAILREMOTE-PRIV-1");
+    snprintf(p.monitors[1].physical, sizeof p.monitors[1].physical, "DP-2");
+    snprintf(p.monitors[1].headless, sizeof p.monitors[1].headless, "TAILREMOTE-PRIV-2");
+    p.moved_n = 4;
+    p.moved[0].ws = 711; p.moved[0].orig_id = 1;
+    snprintf(p.moved[0].from, sizeof p.moved[0].from, "eDP-1");
+    snprintf(p.moved[0].headless, sizeof p.moved[0].headless, "TAILREMOTE-PRIV-1");
+    p.moved[1].ws = 712; p.moved[1].orig_id = 2;
+    snprintf(p.moved[1].from, sizeof p.moved[1].from, "eDP-1");
+    snprintf(p.moved[1].headless, sizeof p.moved[1].headless, "TAILREMOTE-PRIV-1");
+    p.moved[2].ws = 721; p.moved[2].orig_id = 11;
+    snprintf(p.moved[2].from, sizeof p.moved[2].from, "DP-2");
+    snprintf(p.moved[2].headless, sizeof p.moved[2].headless, "TAILREMOTE-PRIV-2");
+    p.moved[3].ws = 722; p.moved[3].orig_id = 12;
+    snprintf(p.moved[3].from, sizeof p.moved[3].from, "DP-2");
+    snprintf(p.moved[3].headless, sizeof p.moved[3].headless, "TAILREMOTE-PRIV-2");
+
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+    e1=e2=d11=d12=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==1 && !strcmp(g_ws[i].monitor,"eDP-1")) e1=true;
+        if (g_ws[i].id==2 && !strcmp(g_ws[i].monitor,"eDP-1")) e2=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+        if (g_ws[i].id==12 && !strcmp(g_ws[i].monitor,"DP-2")) d12=true;
+    }
+    assert(e1 && e2 && d11 && d12);
+}
+
+/* missing marker: two physical monitors with TAILREMOTE-PRIV-1/2 holding
+   renumbered 711,712/721,722 reconstruct destinations by name and original ids
+   by Omarchy block math (dest_index * 10 + slot + 1). */
+static void test_recover_missing_map_named_blocks(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    add_ws(712, "TAILREMOTE-PRIV-1");
+    add_ws(721, "TAILREMOTE-PRIV-2");
+    add_ws(722, "TAILREMOTE-PRIV-2");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+    bool e1=false,e2=false,d11=false,d12=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==1 && !strcmp(g_ws[i].monitor,"eDP-1")) e1=true;
+        if (g_ws[i].id==2 && !strcmp(g_ws[i].monitor,"eDP-1")) e2=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+        if (g_ws[i].id==12 && !strcmp(g_ws[i].monitor,"DP-2")) d12=true;
+    }
+    assert(e1 && e2 && d11 && d12);
+    assert(g_ws_n == 4);
+}
+
+/* partial marker map (monitor entry, no mov lines): the recorded headless uses
+   its recorded monitor; missing headlesses fall back to numbered naming and
+   block math. A sweep failure keeps that output instead of removing residual
+   work. */
+static void test_recover_partial_map(void) {
+    char tmpl[] = "/tmp/tr_privacy_partialXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    tr_privacy_t marker;
+    tr_privacy_init(&marker, &fake_ops);
+    marker.monitors_n = 1;
+    marker.primary_index = 0;
+    snprintf(marker.monitors[0].physical, sizeof marker.monitors[0].physical, "DP-2");
+    snprintf(marker.monitors[0].headless, sizeof marker.monitors[0].headless,
+             "TAILREMOTE-PRIV-1");
+    assert(tr_privacy_marker_save(path, &marker) == 0);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-3", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    add_ws(712, "TAILREMOTE-PRIV-1");
+    add_ws(732, "TAILREMOTE-PRIV-3");
+    add_ws(735, "TAILREMOTE-PRIV-3");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_marker_load(path, &p) == 0);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+
+    bool d11=false,d12=false,e2=false,e5=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+        if (g_ws[i].id==12 && !strcmp(g_ws[i].monitor,"DP-2")) d12=true;
+        if (g_ws[i].id==2 && !strcmp(g_ws[i].monitor,"eDP-1")) e2=true;
+        if (g_ws[i].id==5 && !strcmp(g_ws[i].monitor,"eDP-1")) e5=true;
+    }
+    assert(d11 && d12 && e2 && e5);
+    assert(g_ws_n == 4);
+
+    /* Failure on one headless's sweep: it keeps its leftover workspace and is
+       not removed, while a later recovery retries it. */
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-3", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    add_ws(712, "TAILREMOTE-PRIV-1");
+    add_ws(732, "TAILREMOTE-PRIV-3");
+    g_move_fail_ws = 712;
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_marker_load(path, &p) == 0);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") != 0);
+    assert(g_removed == 1); /* only PRIV-3 emptied; PRIV-1 kept */
+    bool kept712 = false, moved711 = false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==712 && !strcmp(g_ws[i].monitor,"TAILREMOTE-PRIV-1")) kept712=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) moved711=true;
+    }
+    assert(kept712 && moved711);
+
+    remove(path);
+    rmdir(dir);
+}
+
+/* malformed marker (load fails) leaves history empty and recovery still uses
+   the same naming/block fallback. */
+static void test_recover_malformed_map_fallback(void) {
+    char tmpl[] = "/tmp/tr_privacy_badmapXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+    FILE *f = fopen(path, "w");
+    assert(f);
+    assert(fputs("v1\ntruncated", f) >= 0);
+    assert(fclose(f) == 0);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(711, "TAILREMOTE-PRIV-1");
+    add_ws(721, "TAILREMOTE-PRIV-2");
+
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_marker_load(path, &p) != 0);
+    assert(p.moved_n == 0 && p.monitors_n == 0);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+    bool e1=false,d11=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==1 && !strcmp(g_ws[i].monitor,"eDP-1")) e1=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+    }
+    assert(e1 && d11);
+
+    remove(path);
+    rmdir(dir);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
@@ -1294,6 +1744,15 @@ int main(void) {
     test_recover_exact_restore_from_map();
     test_recover_all_prefix_headlesses();
     test_recover_multiple_headlesses();
+    test_marker_atomic_save();
+    test_marker_load_malformed_and_partial();
+    test_activation_writes_marker_map();
+    test_activation_marker_failure_rolls_back();
+    test_activation_failure_keeps_prior_marker();
+    test_recover_pre_and_mixed_renumber_map();
+    test_recover_missing_map_named_blocks();
+    test_recover_partial_map();
+    test_recover_malformed_map_fallback();
     puts("ok");
     return 0;
 }

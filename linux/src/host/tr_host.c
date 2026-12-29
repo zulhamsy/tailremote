@@ -290,11 +290,16 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
             return;
         }
 
-        /* Write the crash marker BEFORE mutating anything. If the host dies part
-           way through activation (after moving a workspace, before it could be
-           recorded), the next start must still run recovery rather than leave
-           the desktop stranded on the headless output. */
-        host_privacy_marker_write(true);
+        /* The controller now persists the complete per-monitor map atomically
+           before mutating workspaces. Configure its marker path here (also set
+           at host create) so activation itself owns the crash-marker write. */
+        char mpath[PATH_MAX];
+        bool have_marker_path = host_privacy_marker_path(mpath, sizeof(mpath));
+        if (have_marker_path) {
+            tr_privacy_set_marker_path(&host->privacy, mpath);
+        }
+        bool had_marker_before = have_marker_path && tr_privacy_marker_present(mpath);
+
         /* Set the message BEFORE activation draws, so the first painted frame
            already carries the session text. Uses the live session set (usually
            still empty here; the session-add hook refreshes again once the
@@ -302,27 +307,24 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
         tr_host_privacy_refresh_message(host);
         char warn[192] = {0};
         if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
-            /* Activation rolled back cleanly, so there is nothing to recover. */
-            host_privacy_marker_write(false);
+            /* Activation rolled back cleanly. Remove only a marker created by
+               this attempt; never wipe a retained marker from a failed earlier
+               recovery (atomic save also leaves a prior marker intact on a
+               pre-mutation save failure). */
+            if (have_marker_path && !had_marker_before) {
+                tr_privacy_marker_set(mpath, false);
+            }
             pthread_mutex_lock(&host->mu);
             snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
                      warn[0] ? warn : "privacy activation failed");
             pthread_mutex_unlock(&host->mu);
         } else {
-            /* Persist the active per-monitor map into the crash marker so a
-               crash can restore each monitor and workspace id exactly. Best
-               effort: a failure here must not undo a successful activation. */
-            char mpath[PATH_MAX];
-            if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
-                tr_privacy_marker_save(mpath, &host->privacy) != 0) {
-                fprintf(stderr, "tailremote: privacy: could not save privacy map\n");
-            }
-
-            /* Activation succeeded, but the controller still fills `warn` when
-               the physical-input grab is degraded (1) or unavailable (-1):
-               warn-and-continue, so surface it rather than leave the block
-               silently incomplete. A clean activation clears any stale warning.
-               (Lock order is privacy_mu -> host->mu, as above.) */
+            /* Activation succeeded and already saved the post-renumber map
+               atomically; its warn may still carry a marker-update failure or
+               the physical-input guard degraded/unavailable (1/-1). Surface it
+               rather than leave the block silently incomplete. A clean
+               activation clears any stale warning. (Lock order is privacy_mu ->
+               host->mu, as above.) */
             pthread_mutex_lock(&host->mu);
             if (warn[0]) {
                 snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
@@ -868,6 +870,12 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_condattr_destroy(&cv_attr);
     tr_sleep_inhibit_init(&host->sleep_inhibit);
     tr_privacy_init(&host->privacy, &tr_privacy_hypr_ops);
+    {
+        char mpath[PATH_MAX];
+        if (host_privacy_marker_path(mpath, sizeof(mpath))) {
+            tr_privacy_set_marker_path(&host->privacy, mpath);
+        }
+    }
     char lock_mode_str[16];
     tr_settings_load_lock_on_disconnect(lock_mode_str, sizeof lock_mode_str);
     host->lock_mode = tr_lock_parse_mode(lock_mode_str);
@@ -976,28 +984,36 @@ int tr_host_start(tr_host_t *host) {
 
     /* Crash recovery: a leftover marker means the previous run died while
        privacy was active and left the physical display hidden. Restore it
-       before serving any session. INVARIANT: this must run before the host
-       creates its own `--headless` capture headless below, and passes that
-       headless name as an exclusion so recovery can never remove it. */
+       before serving any session. Also run recovery even with no marker, so a
+       crash during headless creation (before the marker could be persisted)
+       still cleans up stranded privacy headlesses. INVARIANT: this must run
+       before the host creates its own `--headless` capture headless below, and
+       passes that headless name as an exclusion so recovery can never remove
+       it. */
     {
         char mpath[PATH_MAX];
-        if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
-            tr_privacy_marker_present(mpath)) {
-            /* Clear the marker only when recovery fully restored the display;
-               otherwise keep it so a later start retries. The exclude must be
-               the host's own capture headless so recovery can never remove it:
-               the headless is created below, so at this point its name is only
-               known when a previous run recorded one; otherwise fall back to the
-               default name tr_capture_ensure_headless uses when given none. */
-            const char *exclude = host->vdisp.name[0] ? host->vdisp.name : "TAILREMOTE";
-            /* Load the persisted per-monitor map so recovery restores each
-               workspace to its exact monitor and original id. A missing or
-               malformed map is non-fatal: recovery then falls back to prefix
-               discovery and the first non-headless monitor. */
+        bool have_marker_path = host_privacy_marker_path(mpath, sizeof(mpath));
+        if (have_marker_path) {
+            tr_privacy_set_marker_path(&host->privacy, mpath);
+        }
+        bool marker_present = have_marker_path && tr_privacy_marker_present(mpath);
+        /* Clear the marker only when recovery fully restored the display;
+           otherwise keep it so a later start retries. The exclude must be the
+           host's own capture headless so recovery can never remove it: the
+           headless is created below, so at this point its name is only known
+           when a previous run recorded one; otherwise fall back to the default
+           name tr_capture_ensure_headless uses when given none. */
+        const char *exclude = host->vdisp.name[0] ? host->vdisp.name : "TAILREMOTE";
+        /* Load the persisted per-monitor map so recovery restores each
+           workspace to its exact monitor and original id. A missing or
+           malformed map is non-fatal: recovery then falls back to naming/block
+           reconstruction (the controller preserves ops + marker path either
+           way). */
+        if (marker_present) {
             (void)tr_privacy_marker_load(mpath, &host->privacy);
-            if (tr_privacy_recover(&host->privacy, exclude) == 0) {
-                tr_privacy_marker_set(mpath, false);
-            }
+        }
+        if (tr_privacy_recover(&host->privacy, exclude) == 0 && marker_present) {
+            tr_privacy_marker_set(mpath, false);
         }
     }
 

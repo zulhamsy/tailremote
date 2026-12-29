@@ -61,6 +61,9 @@ extern const tr_privacy_ops_t tr_privacy_hypr_ops;
    multi-output desktop (and more than the 2-4 the client switcher handles). */
 #define TR_PRIVACY_MAX_MONITORS 8
 
+/* Fixed storage for the crash-marker path copied into the controller. */
+#define TR_PRIVACY_MARKER_PATH_MAX 1024
+
 /* Distinct name for the privacy headless output (single-monitor case), and the
    prefix for the numbered per-monitor outputs (multi-monitor case). Chosen so
    the privacy path can never remove (or be confused with) the host's own capture
@@ -93,25 +96,38 @@ typedef struct tr_privacy {
     } moved[TR_PRIVACY_MAX_MOVED];
     int moved_n;
     const tr_privacy_ops_t *ops;
+    /* Optional crash-marker path configured by the host. Activation atomically
+       persists the complete map here before moving any workspace; empty skips
+       marker I/O (as in unit tests that exercise the pure controller). */
+    char marker_path[TR_PRIVACY_MARKER_PATH_MAX];
 } tr_privacy_t;
 
 /* Zero the controller and bind it to ops (ops is borrowed, not copied). */
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops);
 
-/* Host-restart crash marker: a file the host creates just before privacy turns
-   active and removes when it is released. A stale marker at start means the
-   previous run died while active, so the host must run tr_privacy_recover.
-   Filesystem-only (stdio), so the pure controller keeps linking into
-   test_privacy without the Hyprland/capture deps. Initialised with the resolved
-   marker path (config dir + "/privacy-active"); the host computes it. */
+/* Set (or clear with NULL/"") the crash-marker path. The path is copied; when
+   configured, tr_privacy_activate persists the complete per-monitor map there
+   atomically before mutating workspaces so a crash can be recovered exactly. */
+void tr_privacy_set_marker_path(tr_privacy_t *p, const char *path);
+
+/* Host-restart crash marker: a file holding the active per-monitor map, written
+   atomically by activation before any workspace moves and removed by the host
+   when privacy is cleanly released. A stale marker at start means the previous
+   run died while active, so the host must run tr_privacy_recover. Filesystem-only
+   (stdio/POSIX), so the pure controller keeps linking into test_privacy without
+   the Hyprland/capture deps. The resolved path is config dir +
+   "/privacy-active"; the host computes it. */
 int tr_privacy_marker_set(const char *path, bool on); /* 0 on success */
 bool tr_privacy_marker_present(const char *path);
 
 /* Persist / reload the active per-monitor map as a plain-text file so a crashed
    run can restore each monitor and workspace id exactly. save writes the whole
-   map (monitors, moved records, primary index); load refills it and returns
-   non-zero on a missing or malformed file. Filesystem-only (stdio), so the pure
-   controller keeps linking into test_privacy without the Hyprland/capture deps. */
+   map (monitors, moved records, primary index) to a temporary file in the same
+   directory, fsyncs it, and atomically renames it over `path`; on any failure it
+   unlinks the temp and leaves an existing marker intact. load refills the map
+   (preserving ops and marker path) and returns non-zero on a missing or
+   malformed file. Filesystem-only (stdio/POSIX), so the pure controller keeps
+   linking into test_privacy without the Hyprland/capture deps. */
 int tr_privacy_marker_save(const char *path, const tr_privacy_t *p);
 int tr_privacy_marker_load(const char *path, tr_privacy_t *p);
 
@@ -121,9 +137,13 @@ const tr_privacy_monitor_t *tr_privacy_primary(const tr_privacy_t *p);
 /* Hide every physical monitor's workspaces behind one headless output per
    non-headless monitor, each created at its source monitor's current mode +
    scale, and draw the cover on every physical output. `monitor` names the
-   primary physical monitor (its headless is `monitors[primary_index]`). Idempotent
-   while active. On failure rolls back any partial change, sets a human-readable
-   warn, and returns non-zero with active == false. */
+   primary physical monitor (its headless is `monitors[primary_index]`). When a
+   marker path is configured, the complete planned map is atomically persisted
+   before any workspace is moved and again after block renumbering so a crash
+   can recover exact monitors and ids. Idempotent while active. On failure rolls
+   back any partial change (including headless outputs and an attempt marker
+   when no prior marker existed), sets a human-readable warn, and returns
+   non-zero with active == false. */
 int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t warn_cap);
 
 /* Activate using the focused non-headless monitor as the primary (its mode/scale),
@@ -140,14 +160,19 @@ int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap);
 int tr_privacy_deactivate(tr_privacy_t *p);
 
 /* Deactivate-like restore that is safe when no in-memory history exists (host
-   restart / crash while active). Discovers the headless output from the monitor
-   list (preferring the privacy name) when p->headless is unset, sweeps every
-   workspace on it back to its recorded monitor (else the first non-headless
-   monitor), removes it, and leaves active == false. Works with moved_n == 0.
-   `exclude_name` (may be NULL) is skipped when discovering the headless output,
-   so a caller can protect its own headless monitor (e.g. the host's capture
-   headless) from removal. Returns 0 only on full success; on failure the caller
-   must keep the crash marker so a later start retries. */
+   restart / crash while active). Discovers every privacy headless from the
+   monitor list and resolves each destination from the recorded map, else from
+   its name (TAILREMOTE-PRIV-<n> -> nth non-headless monitor; plain/malformed ->
+   first non-headless). For each workspace it prefers a recorded move (matched
+   by its post-renumber ws id OR its orig_id, covering crashes before/after
+   renumber); otherwise it moves it to the resolved destination and reconstructs
+   the original id from Omarchy's block math (dest_index * 10 + slot + 1).
+   Removes an output only after a fully successful sweep, leaving active ==
+   false. Works with moved_n == 0 or a partial/malformed map. `exclude_name`
+   (may be NULL) is skipped when discovering outputs, so a caller can protect
+   its own headless monitor (e.g. the host's capture headless) from removal.
+   Returns 0 only on full success; on failure the caller must keep the crash
+   marker so a later start retries. */
 int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name);
 
 bool tr_privacy_is_active(const tr_privacy_t *p);

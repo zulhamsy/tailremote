@@ -1002,11 +1002,68 @@ static void test_block_collision_keeps_ids(void) {
     add_ws(1, "eDP-1"); add_ws(2, "DP-2");
     add_ws(711, "TAILREMOTE-PRIV-1"); g_placeholders[g_placeholder_n++] = 711;
     add_ws(712, "TAILREMOTE-PRIV-2"); g_placeholders[g_placeholder_n++] = 712; /* same block 71 */
+    /* focus the active workspaces so each headless's placeholder is released and
+       the renumber would otherwise *succeed* for both monitors -- the collision
+       must be the thing that stops the second, not "id taken". */
+    g_mons[0].active_ws = 1; g_mons[1].active_ws = 2;
+
     tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
     char warn[160] = {0};
     assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
     assert(p.monitors[0].headless_block == 71);
     assert(p.monitors[1].headless_block == 71); /* collision tolerated */
+
+    /* monitor 0 adopted into block 71 ... */
+    bool got711 = false;
+    for (int i = 0; i < g_ws_n; ++i)
+        if (g_ws[i].id == 711 && !strcmp(g_ws[i].monitor, "TAILREMOTE-PRIV-1")) got711 = true;
+    assert(got711);
+
+    /* ... while monitor 1's workspace kept its original id (renumber skipped). */
+    bool got2 = false;
+    for (int i = 0; i < g_ws_n; ++i)
+        if (g_ws[i].id == 2 && !strcmp(g_ws[i].monitor, "TAILREMOTE-PRIV-2")) got2 = true;
+    assert(got2);
+    bool got712 = false;
+    for (int i = 0; i < g_ws_n; ++i)
+        if (g_ws[i].id == 712) got712 = true;
+    assert(!got712); /* nothing was renumbered into 712 */
+
+    /* no duplicate workspace id exists */
+    for (int i = 0; i < g_ws_n; ++i)
+        for (int j = i + 1; j < g_ws_n; ++j)
+            assert(g_ws[i].id != g_ws[j].id);
+
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_removed == 2);
+    /* original ids restored on the original monitors */
+    bool e1 = false, d2 = false;
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == 1 && !strcmp(g_ws[i].monitor, "eDP-1")) e1 = true;
+        if (g_ws[i].id == 2 && !strcmp(g_ws[i].monitor, "DP-2")) d2 = true;
+    }
+    assert(e1 && d2);
+}
+
+/* two headlesses with no placeholder (block 0): neither renumbers, ids kept */
+static void test_block_zero_two_headlesses_keeps_ids(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1"); add_ws(2, "DP-2");
+
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(p.monitors[0].headless_block == 0);
+    assert(p.monitors[1].headless_block == 0);
+    assert(g_renamed_n == 0); /* no adoption into an unknown block */
+    bool a = false, b = false;
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == 1 && !strcmp(g_ws[i].monitor, "TAILREMOTE-PRIV-1")) a = true;
+        if (g_ws[i].id == 2 && !strcmp(g_ws[i].monitor, "TAILREMOTE-PRIV-2")) b = true;
+    }
+    assert(a && b);
     assert(tr_privacy_deactivate(&p) == 0);
 }
 
@@ -1090,6 +1147,7 @@ int main(void) {
     test_block_learned_after_creation();
     test_per_monitor_blocks_and_restore();
     test_block_collision_keeps_ids();
+    test_block_zero_two_headlesses_keeps_ids();
     test_rollback_second_monitor_move();
     test_new_workspace_on_second_headless();
     test_recover_multiple_headlesses();

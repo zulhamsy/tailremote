@@ -1,7 +1,7 @@
 import { api } from './api.js';
 import { setAudioOffer } from './codec.js';
 import { resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget } from './display-mode.js';
-import { installDisplaySwitcher } from './display-switcher.js';
+import { canMatchViewerAspect, installDisplaySwitcher } from './display-switcher.js';
 import { initLanguage, onLanguageChange, t } from './i18n.js';
 import { createZoom, createDesktopView } from './zoom.js';
 import { installInput } from './input.js';
@@ -366,7 +366,7 @@ function startViewer() {
     if (!isSelectionCurrent(generation)) return;
     await viewerHzReady;
     if (!isSelectionCurrent(generation)) return;
-    if (next.isVirtual && matchViewer && !phoneViewer) {
+    if (canMatchViewerAspect(next) && matchViewer && !phoneViewer) {
       const isWin = host.platform === 'windows';
       const target = viewerMatchTarget(host.platform, { virtual: true });
       const curW = isWin ? (next.pixelWidth || next.width) : next.width;

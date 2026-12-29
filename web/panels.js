@@ -1,5 +1,6 @@
 import { api } from './api.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
+import { canOpenInNewTab, canRemoveDisplay, isPrivacyMonitor } from './display-switcher.js';
 import { localizeError, t } from './i18n.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
 
@@ -227,7 +228,7 @@ export function installPanels({
         };
 
         const actions = el('div', null, 'displayRowActions');
-        if (d.isVirtual) {
+        if (canRemoveDisplay(d)) {
           const remove = el('button', null, 'rowIconBtn danger');
           remove.type = 'button';
           remove.title = t('panel.removeVirtual');
@@ -260,14 +261,16 @@ export function installPanels({
           actions.append(remove);
         }
 
-        const link = el('a', null, 'rowIconBtn');
-        link.href = '/display/' + encodeURIComponent(d.id);
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.title = t('panel.openNewTab');
-        link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
-        link.append(rowIconSvg('M5.5 4.5h6v6M11.5 4.5l-7 7'));
-        actions.append(link);
+        if (canOpenInNewTab(d)) {
+          const link = el('a', null, 'rowIconBtn');
+          link.href = '/display/' + encodeURIComponent(d.id);
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.title = t('panel.openNewTab');
+          link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
+          link.append(rowIconSvg('M5.5 4.5h6v6M11.5 4.5l-7 7'));
+          actions.append(link);
+        }
         row.append(main, actions);
         nodes.push(row);
       }
@@ -315,6 +318,7 @@ export function installPanels({
 
     const showModes =
       hostSnapshot.displayModes !== false &&
+      !isPrivacyMonitor(getDisplay()) &&
       (hostSnapshot.platform !== 'linux' || Boolean(getDisplay()?.isVirtual));
     let modeHost = null;
     const geometryChanged = (a, b) =>

@@ -14,6 +14,22 @@ export function shouldShowInlineSwitcher(displays, phoneViewer = false) {
   return !phoneViewer && Array.isArray(displays) && displays.length >= 2 && displays.length <= MAX_INLINE_DISPLAYS;
 }
 
+export function isPrivacyMonitor(display) {
+  return Boolean(display?.privacyMonitor);
+}
+
+export function canRemoveDisplay(display) {
+  return Boolean(display?.isVirtual) && !isPrivacyMonitor(display);
+}
+
+export function canOpenInNewTab(display) {
+  return !isPrivacyMonitor(display);
+}
+
+export function canMatchViewerAspect(display) {
+  return Boolean(display?.isVirtual) && !isPrivacyMonitor(display);
+}
+
 function createDisplayIcon(isVirtual) {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('class', 'icon');

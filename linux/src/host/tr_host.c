@@ -309,6 +309,15 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
                      warn[0] ? warn : "privacy activation failed");
             pthread_mutex_unlock(&host->mu);
         } else {
+            /* Persist the active per-monitor map into the crash marker so a
+               crash can restore each monitor and workspace id exactly. Best
+               effort: a failure here must not undo a successful activation. */
+            char mpath[PATH_MAX];
+            if (host_privacy_marker_path(mpath, sizeof(mpath)) &&
+                tr_privacy_marker_save(mpath, &host->privacy) != 0) {
+                fprintf(stderr, "tailremote: privacy: could not save privacy map\n");
+            }
+
             /* Activation succeeded, but the controller still fills `warn` when
                the physical-input grab is degraded (1) or unavailable (-1):
                warn-and-continue, so surface it rather than leave the block
@@ -919,6 +928,11 @@ int tr_host_start(tr_host_t *host) {
                known when a previous run recorded one; otherwise fall back to the
                default name tr_capture_ensure_headless uses when given none. */
             const char *exclude = host->vdisp.name[0] ? host->vdisp.name : "TAILREMOTE";
+            /* Load the persisted per-monitor map so recovery restores each
+               workspace to its exact monitor and original id. A missing or
+               malformed map is non-fatal: recovery then falls back to prefix
+               discovery and the first non-headless monitor. */
+            (void)tr_privacy_marker_load(mpath, &host->privacy);
             if (tr_privacy_recover(&host->privacy, exclude) == 0) {
                 tr_privacy_marker_set(mpath, false);
             }

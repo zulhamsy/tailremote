@@ -1100,6 +1100,52 @@ static void test_new_workspace_on_second_headless(void) {
     assert(ok);
 }
 
+/* marker map round-trip: save after activation, load into a fresh controller,
+   and get the same monitors and move records back. */
+static void test_marker_map_round_trip(void) {
+    char tmpl[] = "/tmp/tr_privacy_mapXXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir);
+    char path[256];
+    snprintf(path, sizeof path, "%s/privacy-active", dir);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(3, "DP-2");
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_marker_save(path, &p) == 0);
+
+    tr_privacy_t restored;
+    tr_privacy_init(&restored, &fake_ops);
+    assert(tr_privacy_marker_load(path, &restored) == 0);
+    assert(restored.monitors_n == 2);
+    assert(strcmp(restored.monitors[0].physical, "eDP-1") == 0);
+    assert(strcmp(restored.monitors[1].headless, "TAILREMOTE-PRIV-2") == 0);
+    assert(restored.moved_n == 2);
+    remove(path);
+    rmdir(dir);
+}
+
+/* missing marker: fall back to prefix discovery, sweep every privacy headless */
+static void test_recover_all_prefix_headlesses(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(4, "TAILREMOTE-PRIV-1");
+    add_ws(5, "TAILREMOTE-PRIV-2");
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_removed == 2);
+    for (int i = 0; i < g_ws_n; ++i) assert(strcmp(g_ws[i].monitor, "eDP-1") == 0);
+}
+
 /* recover discovers every TAILREMOTE-PRIV* output and sweeps each back. */
 static void test_recover_multiple_headlesses(void) {
     reset();
@@ -1150,6 +1196,8 @@ int main(void) {
     test_block_zero_two_headlesses_keeps_ids();
     test_rollback_second_monitor_move();
     test_new_workspace_on_second_headless();
+    test_marker_map_round_trip();
+    test_recover_all_prefix_headlesses();
     test_recover_multiple_headlesses();
     puts("ok");
     return 0;

@@ -107,6 +107,14 @@ void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops);
 int tr_privacy_marker_set(const char *path, bool on); /* 0 on success */
 bool tr_privacy_marker_present(const char *path);
 
+/* Persist / reload the active per-monitor map as a plain-text file so a crashed
+   run can restore each monitor and workspace id exactly. save writes the whole
+   map (monitors, moved records, primary index); load refills it and returns
+   non-zero on a missing or malformed file. Filesystem-only (stdio), so the pure
+   controller keeps linking into test_privacy without the Hyprland/capture deps. */
+int tr_privacy_marker_save(const char *path, const tr_privacy_t *p);
+int tr_privacy_marker_load(const char *path, tr_privacy_t *p);
+
 /* The primary (target) monitor's entry, or NULL when primary_index is invalid. */
 const tr_privacy_monitor_t *tr_privacy_primary(const tr_privacy_t *p);
 

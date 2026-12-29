@@ -100,6 +100,7 @@ static void unblock_if_bound(tr_privacy_t *p) {
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops) {
     if (!p) return;
     memset(p, 0, sizeof(*p));
+    p->primary_index = -1;
     p->ops = ops;
 }
 
@@ -125,6 +126,111 @@ bool tr_privacy_marker_present(const char *path) {
     if (!f) return false;
     fclose(f);
     return true;
+}
+
+/* Plain-text map format (v1): a header line, one `mon` line per monitor, one
+   `primary` line, then one `mov` line per recorded move. Monitor names never
+   contain whitespace, so tokens are unambiguous. */
+int tr_privacy_marker_save(const char *path, const tr_privacy_t *p) {
+    if (!path || !path[0] || !p) return -1;
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+
+    fprintf(f, "v1\n");
+    for (int i = 0; i < p->monitors_n; ++i) {
+        const tr_privacy_monitor_t *m = &p->monitors[i];
+        int scale_milli = (int)(m->scale * 1000.0f + 0.5f);
+        fprintf(f, "mon %s %s %d %d %d %d %d %d %d\n",
+                m->physical, m->headless,
+                m->headless_created ? 1 : 0,
+                m->headless_block, m->width, m->height, m->fps,
+                scale_milli, m->active_ws);
+    }
+    fprintf(f, "primary %d\n", p->primary_index);
+    for (int i = 0; i < p->moved_n; ++i) {
+        fprintf(f, "mov %d %d %s %s\n",
+                p->moved[i].ws, p->moved[i].orig_id,
+                p->moved[i].from, p->moved[i].headless);
+    }
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+int tr_privacy_marker_load(const char *path, tr_privacy_t *p) {
+    if (!path || !path[0] || !p) return -1;
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+
+    char line[512];
+    if (!fgets(line, sizeof(line), f) || line[0] != 'v' || line[1] != '1') {
+        fclose(f);
+        return -1;
+    }
+
+    /* Build into a scratch controller so a malformed file never leaves the
+       caller half-populated; commit wholesale on success. */
+    tr_privacy_t loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    loaded.primary_index = -1;
+
+    while (fgets(line, sizeof(line), f)) {
+        char key[16];
+        if (sscanf(line, "%15s", key) != 1) { fclose(f); return -1; }
+        if (strcmp(key, "mon") == 0) {
+            if (loaded.monitors_n >= TR_PRIVACY_MAX_MONITORS) { fclose(f); return -1; }
+            tr_privacy_monitor_t *m = &loaded.monitors[loaded.monitors_n];
+            char phys[64], head[64];
+            int created, block, w, h, fps, scale_milli, active_ws;
+            if (sscanf(line, "mon %63s %63s %d %d %d %d %d %d %d",
+                       phys, head, &created, &block, &w, &h, &fps, &scale_milli,
+                       &active_ws) != 9) {
+                fclose(f);
+                return -1;
+            }
+            snprintf(m->physical, sizeof(m->physical), "%s", phys);
+            snprintf(m->headless, sizeof(m->headless), "%s", head);
+            m->headless_created = created != 0;
+            m->headless_block = block;
+            m->width = w;
+            m->height = h;
+            m->fps = fps;
+            m->scale = (float)scale_milli / 1000.0f;
+            m->active_ws = active_ws;
+            loaded.monitors_n++;
+        } else if (strcmp(key, "primary") == 0) {
+            if (sscanf(line, "primary %d", &loaded.primary_index) != 1) {
+                fclose(f);
+                return -1;
+            }
+        } else if (strcmp(key, "mov") == 0) {
+            if (loaded.moved_n >= TR_PRIVACY_MAX_MOVED) { fclose(f); return -1; }
+            int ws, orig;
+            char from[64], head[64];
+            if (sscanf(line, "mov %d %d %63s %63s", &ws, &orig, from, head) != 4) {
+                fclose(f);
+                return -1;
+            }
+            loaded.moved[loaded.moved_n].ws = ws;
+            loaded.moved[loaded.moved_n].orig_id = orig;
+            snprintf(loaded.moved[loaded.moved_n].from, sizeof(loaded.moved[0].from),
+                     "%s", from);
+            snprintf(loaded.moved[loaded.moved_n].headless, sizeof(loaded.moved[0].headless),
+                     "%s", head);
+            loaded.moved_n++;
+        } else {
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+
+    if (loaded.primary_index < 0 || loaded.primary_index >= loaded.monitors_n) {
+        loaded.primary_index = loaded.monitors_n > 0 ? 0 : -1;
+    }
+
+    const tr_privacy_ops_t *ops = p->ops;
+    memcpy(p, &loaded, sizeof(loaded));
+    p->ops = ops;
+    return 0;
 }
 
 /* The privacy headless name for the `index`-th (0-based, in monitor order) of

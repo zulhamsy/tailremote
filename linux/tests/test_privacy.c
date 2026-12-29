@@ -68,10 +68,17 @@ static int g_renamed_n;
 static int g_rename_fail_from = -1;
 static char g_ev[128][24];
 static int g_ev_n;
-static int g_placeholder_id; /* the headless's empty placeholder ws, released on focus */
+static int g_placeholders[8]; /* empty placeholder ws ids on the privacy headlesses */
+static int g_placeholder_n;
 
 static void ev(const char *s) {
     if (g_ev_n < (int)(sizeof(g_ev) / sizeof(g_ev[0]))) snprintf(g_ev[g_ev_n++], sizeof(g_ev[0]), "%s", s);
+}
+
+static bool is_placeholder(int id) {
+    for (int i = 0; i < g_placeholder_n; ++i)
+        if (g_placeholders[i] == id) return true;
+    return false;
 }
 
 static int fake_list_monitors(tr_hypr_mon_t *out, int cap) {
@@ -164,8 +171,17 @@ static void fake_unblock_input(void) {
 }
 
 static int fake_active_workspace_id(const char *monitor, int *out_id) {
-    (void)monitor;
     if (out_id) *out_id = g_active_ws;
+    if (!monitor) return 0;
+    int n = g_mon_n < (int)(sizeof(g_mons) / sizeof(g_mons[0]))
+                ? g_mon_n
+                : (int)(sizeof(g_mons) / sizeof(g_mons[0]));
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(g_mons[i].name, monitor) == 0 && g_mons[i].active_ws != 0) {
+            if (out_id) *out_id = g_mons[i].active_ws;
+            break;
+        }
+    }
     return 0;
 }
 
@@ -173,17 +189,24 @@ static int fake_focus_workspace(int ws) {
     g_focus_n++;
     g_focus_ws = ws;
     { char b[24]; snprintf(b, sizeof b, "f%d", ws); ev(b); }
-    /* Focusing a workspace on the headless releases its empty placeholder, as
-       Hyprland removes an empty workspace once it is no longer visible. */
-    if (g_placeholder_id != 0 && ws != g_placeholder_id) {
+    /* Focusing a workspace on a headless releases every empty placeholder on that
+       same headless, as Hyprland removes an empty workspace once it is no longer
+       visible. */
+    char mon[64] = "";
+    for (int i = 0; i < g_ws_n; ++i) {
+        if (g_ws[i].id == ws) {
+            snprintf(mon, sizeof(mon), "%s", g_ws[i].monitor);
+            break;
+        }
+    }
+    if (mon[0]) {
         for (int i = 0; i < g_ws_n; ++i) {
-            if (g_ws[i].id == g_placeholder_id) {
+            if (strcmp(g_ws[i].monitor, mon) == 0 && is_placeholder(g_ws[i].id)) {
                 g_ws[i] = g_ws[g_ws_n - 1];
                 g_ws_n--;
-                break;
+                i--;
             }
         }
-        g_placeholder_id = 0;
     }
     return 0;
 }
@@ -255,7 +278,7 @@ static void reset(void) {
     g_renamed_n = 0;
     g_rename_fail_from = -1;
     g_ev_n = 0;
-    g_placeholder_id = 0;
+    g_placeholder_n = 0;
 }
 
 static void add_mon(const char *name, bool headless, int w, int h, const char *mode, int sn,
@@ -720,7 +743,7 @@ static void test_renumber_into_headless_block(void) {
     add_ws(1, "eDP-1"); /* the user's active workspace */
     add_ws(2, "eDP-1");
     add_ws(711, TR_PRIVACY_HEADLESS_NAME); /* Omarchy's empty placeholder, block 71 */
-    g_placeholder_id = 711;
+    g_placeholders[g_placeholder_n++] = 711;
     g_active_ws = 1;
 
     tr_privacy_t p;
@@ -937,6 +960,105 @@ static void test_block_learned_after_creation(void) {
     assert(tr_privacy_deactivate(&p) == 0);
 }
 
+/* each monitor adopts into its own headless block and restores its own ids */
+static void test_per_monitor_blocks_and_restore(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1"); add_ws(2, "eDP-1");
+    add_ws(11, "DP-2"); add_ws(12, "DP-2");
+    add_ws(711, "TAILREMOTE-PRIV-1"); g_placeholders[g_placeholder_n++] = 711;
+    add_ws(721, "TAILREMOTE-PRIV-2"); g_placeholders[g_placeholder_n++] = 721;
+    g_mons[0].active_ws = 1; g_mons[1].active_ws = 11;
+
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(p.monitors[0].headless_block == 71);
+    assert(p.monitors[1].headless_block == 72);
+
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_removed == 2);
+    /* original ids restored on the original monitors */
+    bool e1=false,e2=false,d11=false,d12=false;
+    for (int i=0;i<g_ws_n;++i) {
+        if (g_ws[i].id==1 && !strcmp(g_ws[i].monitor,"eDP-1")) e1=true;
+        if (g_ws[i].id==2 && !strcmp(g_ws[i].monitor,"eDP-1")) e2=true;
+        if (g_ws[i].id==11 && !strcmp(g_ws[i].monitor,"DP-2")) d11=true;
+        if (g_ws[i].id==12 && !strcmp(g_ws[i].monitor,"DP-2")) d12=true;
+    }
+    assert(e1 && e2 && d11 && d12);
+}
+
+/* colliding blocks: the second headless skips renumber, ids kept */
+static void test_block_collision_keeps_ids(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(1, "eDP-1"); add_ws(2, "DP-2");
+    add_ws(711, "TAILREMOTE-PRIV-1"); g_placeholders[g_placeholder_n++] = 711;
+    add_ws(712, "TAILREMOTE-PRIV-2"); g_placeholders[g_placeholder_n++] = 712; /* same block 71 */
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(p.monitors[0].headless_block == 71);
+    assert(p.monitors[1].headless_block == 71); /* collision tolerated */
+    assert(tr_privacy_deactivate(&p) == 0);
+}
+
+/* a move failure on the second monitor rolls back the first */
+static void test_rollback_second_monitor_move(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(2, "eDP-1"); add_ws(3, "DP-2");
+    g_move_fail_ws = 3;
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(!tr_privacy_is_active(&p));
+    assert(g_removed == 2); /* both created headlesses removed */
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+    assert(strcmp(g_ws[1].monitor, "DP-2") == 0);
+}
+
+/* new work created on headless 2 sweeps back to DP-2, not the first monitor */
+static void test_new_workspace_on_second_headless(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-2", false, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(2, "eDP-1"); add_ws(3, "DP-2");
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    add_ws(9, "TAILREMOTE-PRIV-2");
+    assert(tr_privacy_deactivate(&p) == 0);
+    bool ok = false;
+    for (int i=0;i<g_ws_n;++i)
+        if (g_ws[i].id==9 && !strcmp(g_ws[i].monitor,"DP-2")) ok = true;
+    assert(ok);
+}
+
+/* recover discovers every TAILREMOTE-PRIV* output and sweeps each back. */
+static void test_recover_multiple_headlesses(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-1", true, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 2560, 1440, "2560x1440@60", 1, 1);
+    add_ws(41, "TAILREMOTE-PRIV-1");
+    add_ws(42, "TAILREMOTE-PRIV-2");
+
+    tr_privacy_t p; tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_recover(&p, NULL) == 0);
+    assert(g_removed == 2);
+    assert(strcmp(g_ws[0].monitor, "eDP-1") == 0);
+    assert(strcmp(g_ws[1].monitor, "eDP-1") == 0);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
@@ -966,6 +1088,11 @@ int main(void) {
     test_per_monitor_activation();
     test_per_monitor_zero_workspaces();
     test_block_learned_after_creation();
+    test_per_monitor_blocks_and_restore();
+    test_block_collision_keeps_ids();
+    test_rollback_second_monitor_move();
+    test_new_workspace_on_second_headless();
+    test_recover_multiple_headlesses();
     puts("ok");
     return 0;
 }

@@ -46,36 +46,14 @@ static int undo_moves(tr_privacy_t *p) {
     return fails;
 }
 
-/* Fill out with the first monitor matching headless (true/false) from the
-   monitor list, skipping one named `exclude` (the host's own capture headless,
-   which recovery must never remove). Returns true when one was found. */
-static bool find_monitor(tr_privacy_t *p, bool headless, const char *exclude, char *out, size_t cap) {
-    if (!p->ops || !p->ops->list_monitors) return false;
-    tr_hypr_mon_t mons[64];
-    int n = p->ops->list_monitors(mons, 64);
-    for (int i = 0; i < n; ++i) {
-        if (mons[i].headless != headless) continue;
-        if (exclude && exclude[0] && strcmp(mons[i].name, exclude) == 0) continue;
-        snprintf(out, cap, "%s", mons[i].name);
-        return true;
-    }
-    return false;
-}
-
-/* Fill out with the monitor named exactly `want`, skipping `exclude`. Recovery
-   prefers this so a stranded privacy output is targeted precisely. */
-static bool find_monitor_named(tr_privacy_t *p, const char *want, const char *exclude,
-                               char *out, size_t cap) {
-    if (!p->ops || !p->ops->list_monitors || !want || !want[0]) return false;
-    tr_hypr_mon_t mons[64];
-    int n = p->ops->list_monitors(mons, 64);
-    for (int i = 0; i < n; ++i) {
-        if (strcmp(mons[i].name, want) != 0) continue;
-        if (exclude && exclude[0] && strcmp(mons[i].name, exclude) == 0) continue;
-        snprintf(out, cap, "%s", mons[i].name);
-        return true;
-    }
-    return false;
+/* True when `name` begins with `prefix`. Recovery uses this to discover every
+   TAILREMOTE-PRIV* output (the plain name for a single monitor, the numbered
+   form otherwise) without ever matching the host's own capture headless
+   ("TAILREMOTE") or any unrelated headless. */
+static bool has_prefix(const char *name, const char *prefix) {
+    if (!name || !prefix) return false;
+    size_t n = strlen(prefix);
+    return strncmp(name, prefix, n) == 0;
 }
 
 /* Move every workspace currently on `headless` back to its recorded monitor
@@ -331,21 +309,40 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
 
     /* Focus each monitor's active workspace on its headless (releasing the empty
        placeholder), then adopt every moved workspace into that headless's block so
-       the client's Super+N reaches it. */
+       the client's Super+N reaches it. Two headlesses landing in the same non-zero
+       block would renumber onto the same ids, so only the first renumbers; later
+       colliders keep their original ids (with a warning). */
+    int used_blocks[TR_PRIVACY_MAX_MONITORS];
+    int used_n = 0;
     for (int i = 0; i < cnt; ++i) {
         if (p->monitors[i].active_ws > 0 && p->ops->focus_workspace) {
             (void)p->ops->focus_workspace(p->monitors[i].active_ws);
         }
-        if (p->monitors[i].headless_block > 0 && p->ops->change_workspace_id) {
-            for (int j = 0; j < p->moved_n; ++j) {
-                if (strcmp(p->moved[j].headless, p->monitors[i].headless) != 0) continue;
-                int orig = p->moved[j].orig_id;
-                int slot = (orig - 1) % 10;
-                if (slot < 0) slot += 10;
-                int target = p->monitors[i].headless_block * 10 + slot + 1;
-                if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
-                    p->moved[j].ws = target;
-                }
+        int block = p->monitors[i].headless_block;
+        if (block <= 0 || !p->ops->change_workspace_id) continue;
+        bool collides = false;
+        for (int k = 0; k < used_n; ++k) {
+            if (used_blocks[k] == block) {
+                collides = true;
+                break;
+            }
+        }
+        if (collides) {
+            fprintf(stderr,
+                    "privacy: headless %s block %d already in use by another "
+                    "headless; keeping workspace ids\n",
+                    p->monitors[i].headless, block);
+            continue;
+        }
+        used_blocks[used_n++] = block;
+        for (int j = 0; j < p->moved_n; ++j) {
+            if (strcmp(p->moved[j].headless, p->monitors[i].headless) != 0) continue;
+            int orig = p->moved[j].orig_id;
+            int slot = (orig - 1) % 10;
+            if (slot < 0) slot += 10;
+            int target = block * 10 + slot + 1;
+            if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
+                p->moved[j].ws = target;
             }
         }
     }
@@ -435,43 +432,78 @@ int tr_privacy_deactivate(tr_privacy_t *p) {
 int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     if (!p || !p->ops) return 0;
 
-    /* Discover the stranded privacy output. A restart has no in-memory history,
-       so this prefers the in-memory headless when present, then the privacy
-       name, then any headless (marker present). Task 4 generalizes this to every
-       TAILREMOTE-PRIV* output. */
-    char headless[64];
-    bool ours = false;
-    if (p->monitors_n > 0 && p->monitors[0].headless[0]) {
-        snprintf(headless, sizeof(headless), "%s", p->monitors[0].headless);
-        ours = p->monitors[0].headless_created;
-    } else if (find_monitor_named(p, TR_PRIVACY_HEADLESS_NAME, exclude_name, headless,
-                                  sizeof(headless))) {
-        ours = true; /* the privacy-named output is ours */
-    } else if (find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
-        ours = true; /* marker present: the stranded output is ours */
-    } else {
+    /* A restart has no in-memory history, so discover every stranded privacy
+       output (TAILREMOTE-PRIV and TAILREMOTE-PRIV-<n>) from the monitor list.
+       Each is swept back to its recorded monitor (or the first non-headless
+       monitor for work created during the session / after the crash) and, when
+       the sweep empties it, removed. */
+    if (!p->ops->list_monitors) {
         if (p->ops->clear_surface) p->ops->clear_surface();
         unblock_if_bound(p);
         p->active = false;
+        p->moved_n = 0;
+        p->monitors_n = 0;
+        p->primary_index = 0;
+        memset(p->monitors, 0, sizeof(p->monitors));
+        return 0;
+    }
+
+    tr_hypr_mon_t mons[64];
+    int mn = p->ops->list_monitors(mons, 64);
+    if (mn < 0) mn = 0;
+
+    /* Collect every privacy headless (single or numbered), never the excluded
+       name (the host's own capture headless). */
+    char heads[TR_PRIVACY_MAX_MONITORS][64];
+    int hn = 0;
+    for (int i = 0; i < mn && hn < TR_PRIVACY_MAX_MONITORS; ++i) {
+        if (!mons[i].headless) continue;
+        if (!has_prefix(mons[i].name, TR_PRIVACY_HEADLESS_PREFIX)) continue;
+        if (exclude_name && exclude_name[0] && strcmp(mons[i].name, exclude_name) == 0) continue;
+        snprintf(heads[hn], sizeof(heads[0]), "%s", mons[i].name);
+        hn++;
+    }
+
+    if (hn == 0) {
+        if (p->ops->clear_surface) p->ops->clear_surface();
+        unblock_if_bound(p);
+        p->active = false;
+        p->moved_n = 0;
         p->monitors_n = 0;
         p->primary_index = 0;
         memset(p->monitors, 0, sizeof(p->monitors));
         return 0; /* nothing stranded: safe to clear the marker */
     }
 
+    /* First non-headless monitor is the fallback home for work with no record. */
     char fallback[64];
     fallback[0] = '\0';
-    if (p->monitors_n > 0 && p->monitors[0].physical[0]) {
-        snprintf(fallback, sizeof(fallback), "%s", p->monitors[0].physical);
+    for (int i = 0; i < mn; ++i) {
+        if (!mons[i].headless) {
+            snprintf(fallback, sizeof(fallback), "%s", mons[i].name);
+            break;
+        }
     }
-    if (!fallback[0]) find_monitor(p, false, exclude_name, fallback, sizeof(fallback));
 
-    int fails = sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
     int rc = 0;
-    if (fails > 0) {
-        rc = -1; /* leave the output and the marker: a later start retries */
-    } else if (ours && p->ops->remove_headless) {
-        if (p->ops->remove_headless(headless) != 0) rc = -1;
+    for (int i = 0; i < hn; ++i) {
+        /* Prefer the recorded physical monitor for this headless when present. */
+        char dest[64];
+        dest[0] = '\0';
+        for (int j = 0; j < p->monitors_n; ++j) {
+            if (strcmp(p->monitors[j].headless, heads[i]) == 0 && p->monitors[j].physical[0]) {
+                snprintf(dest, sizeof(dest), "%s", p->monitors[j].physical);
+                break;
+            }
+        }
+        if (!dest[0]) snprintf(dest, sizeof(dest), "%s", fallback);
+
+        int fails = sweep_off_headless(p, heads[i], dest[0] ? dest : NULL);
+        if (fails > 0) {
+            rc = -1; /* leave the output and the marker: a later start retries */
+        } else if (p->ops->remove_headless) {
+            if (p->ops->remove_headless(heads[i]) != 0) rc = -1;
+        }
     }
 
     if (p->ops->clear_surface) p->ops->clear_surface();

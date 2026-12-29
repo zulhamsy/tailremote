@@ -144,9 +144,10 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name);
 
 bool tr_privacy_is_active(const tr_privacy_t *p);
 
-/* Privacy is authoritative over the client's display choice: while active and a
-   headless output is known, return that output's id so a physical display
-   request is redirected to the streamed output; otherwise return requested
+/* Privacy is authoritative over the client's display choice. While active: a
+   physical monitor name maps to its own headless output; a privacy headless id
+   maps to itself; NULL/unknown maps to the primary headless (NULL only when no
+   primary monitor is known). Inactive or NULL controller returns requested
    unchanged. Pure: no tr_hypr / tr_capture calls. */
 const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested);
 

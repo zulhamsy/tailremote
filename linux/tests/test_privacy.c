@@ -522,35 +522,26 @@ static void test_bad_targets(void) {
     assert(g_created == 0);
 }
 
-/* effective_display: while active a physical request is redirected to the
-   headless output; otherwise the request is returned unchanged. */
 static void test_effective_display(void) {
     reset();
     tr_privacy_t p;
     tr_privacy_init(&p, &fake_ops);
-
-    /* inactive: requested passes through untouched */
     assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), "eDP-1") == 0);
 
-    /* active + headless set: redirected to the headless output */
     p.active = true;
-    p.monitors_n = 1;
-    p.primary_index = 0;
-    snprintf(p.monitors[0].headless, sizeof(p.monitors[0].headless), "%s", TR_PRIVACY_HEADLESS_NAME);
-    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), TR_PRIVACY_HEADLESS_NAME) == 0);
-    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), TR_PRIVACY_HEADLESS_NAME) == 0);
+    p.monitors_n = 2;
+    p.primary_index = 1;
+    snprintf(p.monitors[0].physical, sizeof p.monitors[0].physical, "eDP-1");
+    snprintf(p.monitors[0].headless, sizeof p.monitors[0].headless, "TAILREMOTE-PRIV-1");
+    snprintf(p.monitors[1].physical, sizeof p.monitors[1].physical, "DP-2");
+    snprintf(p.monitors[1].headless, sizeof p.monitors[1].headless, "TAILREMOTE-PRIV-2");
 
-    /* active but no headless recorded: requested passes through unchanged */
-    p.monitors[0].headless[0] = '\0';
-    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), "DP-2") == 0);
-
-    /* NULL controller: no privacy state, so the request is returned as-is */
+    assert(strcmp(tr_privacy_effective_display(&p, "eDP-1"), "TAILREMOTE-PRIV-1") == 0);
+    assert(strcmp(tr_privacy_effective_display(&p, "DP-2"), "TAILREMOTE-PRIV-2") == 0);
+    assert(strcmp(tr_privacy_effective_display(&p, "TAILREMOTE-PRIV-2"), "TAILREMOTE-PRIV-2") == 0);
+    assert(strcmp(tr_privacy_effective_display(&p, "nope"), "TAILREMOTE-PRIV-2") == 0); /* primary */
+    assert(strcmp(tr_privacy_effective_display(&p, NULL), "TAILREMOTE-PRIV-2") == 0);
     assert(strcmp(tr_privacy_effective_display(NULL, "eDP-1"), "eDP-1") == 0);
-
-    /* active with a headless set returns it even for a NULL request */
-    p.active = true;
-    snprintf(p.monitors[0].headless, sizeof(p.monitors[0].headless), "%s", TR_PRIVACY_HEADLESS_NAME);
-    assert(strcmp(tr_privacy_effective_display(&p, NULL), TR_PRIVACY_HEADLESS_NAME) == 0);
 }
 
 /* recover with no in-memory history (host restart): discover the headless

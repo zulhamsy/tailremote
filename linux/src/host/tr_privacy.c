@@ -166,11 +166,20 @@ const tr_privacy_monitor_t *tr_privacy_primary(const tr_privacy_t *p) {
 }
 
 const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested) {
-    if (p && p->active) {
-        const tr_privacy_monitor_t *m = tr_privacy_primary(p);
-        if (m && m->headless[0]) return m->headless;
+    if (!p || !p->active) return requested;
+    int n = p->monitors_n;
+    if (n > TR_PRIVACY_MAX_MONITORS) n = TR_PRIVACY_MAX_MONITORS;
+    for (int i = 0; i < n; ++i) {
+        const tr_privacy_monitor_t *m = &p->monitors[i];
+        if (requested && m->physical[0] && strcmp(m->physical, requested) == 0) {
+            return m->headless;
+        }
+        if (requested && m->headless[0] && strcmp(m->headless, requested) == 0) {
+            return m->headless;
+        }
     }
-    return requested;
+    const tr_privacy_monitor_t *primary = tr_privacy_primary(p);
+    return primary ? primary->headless : NULL;
 }
 
 int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t warn_cap) {

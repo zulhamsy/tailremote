@@ -316,14 +316,14 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 400, "Missing displayId", NULL, false);
             return;
         }
-        /* Snapshot privacy under privacy_mu before taking host->mu, and make it
-           authoritative: a physical display requested while privacy is active
-           is redirected to the headless output before it is written to
-           s->display_id or used to recreate capture. */
-        char privacy_headless[64] = {0};
-        if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
-            privacy_headless[0]) {
-            disp_id = privacy_headless;
+        /* Resolve the requested display through the privacy map under
+           privacy_mu before taking host->mu, and make it authoritative: a
+           physical monitor maps to its own privacy headless before it is
+           written to s->display_id or used to recreate capture. */
+        char privacy_disp[64] = {0};
+        if (tr_host_privacy_effective_display(host, disp_id, privacy_disp,
+                                              sizeof(privacy_disp))) {
+            disp_id = privacy_disp;
         }
         pthread_mutex_lock(&host->mu);
         tr_session_t *s = find_session_locked(host, sid, owner);
@@ -518,11 +518,9 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             tailhttp_send_error(conn, 404, "Virtual display not found.", NULL, false);
             return;
         }
-        /* Privacy owns its headless output while active: refuse to remove it
+        /* Privacy owns its headless outputs while active: refuse to remove one
            out from under the live session that streams it. */
-        char privacy_headless[64] = {0};
-        if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
-            privacy_headless[0] && strcmp(id, privacy_headless) == 0) {
+        if (tr_host_privacy_is_headless(host, id)) {
             tailhttp_send_error(conn, 409, "Display is in use by privacy.", NULL, false);
             return;
         }
@@ -559,6 +557,13 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             if (id_len >= sizeof(disp_id)) id_len = sizeof(disp_id) - 1;
             memcpy(disp_id, rest, id_len);
             disp_id[id_len] = '\0';
+            /* Refuse mode changes on a privacy headless so selecting a privacy
+               monitor can never resize the streamed output away from its
+               source monitor's mode. */
+            if (tr_host_privacy_is_headless(host, disp_id)) {
+                tailhttp_send_error(conn, 409, "Display is in use by privacy.", NULL, false);
+                return;
+            }
             if (!is_virtual_display_id(host, disp_id)) {
                 tailhttp_send_error(conn, 422, "Display mode changes are only supported on virtual displays.", NULL, false);
                 return;

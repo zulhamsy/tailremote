@@ -175,6 +175,15 @@ void tr_host_privacy_maybe_release(tr_host_t *host);
    that touches Wayland). Safe to call from any host thread and while inactive. */
 void tr_host_privacy_refresh_message(tr_host_t *host);
 bool tr_host_privacy_snapshot(tr_host_t *host, char *headless_out, size_t cap);
+/* Resolve a requested display through the privacy map under privacy_mu.
+   Returns false (out emptied) when privacy is inactive or unresolved. */
+bool tr_host_privacy_effective_display(tr_host_t *host, const char *requested, char *out, size_t cap);
+/* Copy the active per-monitor privacy map under privacy_mu. Returns the count
+   copied (0 when inactive); sets *primary_index to the primary entry index. */
+int tr_host_privacy_monitors(tr_host_t *host, tr_privacy_monitor_t *out, int cap,
+                             int *primary_index);
+/* True while privacy is active and `id` is one of its streamed headless ids. */
+bool tr_host_privacy_is_headless(tr_host_t *host, const char *id);
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);
@@ -197,6 +206,8 @@ int tr_host_start_http(tr_host_t *host);
 
 /* tr_host_status.c */
 void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d);
+void tr_host_write_privacy_display_json(tr_jb_t *jb, const tr_display_t *d, const char *label,
+                                        bool primary);
 void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
                            const tailhttp_req_t *req, bool is_direct_req);
 void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn);

@@ -33,6 +33,25 @@ void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d) {
     tr_jb_obj_end(jb);
 }
 
+void tr_host_write_privacy_display_json(tr_jb_t *jb, const tr_display_t *d, const char *label,
+                                        bool primary) {
+    tr_jb_obj_begin(jb);
+    tr_jb_kv_str(jb, "id", d->id);
+    tr_jb_kv_str(jb, "name", (label && label[0]) ? label : d->id);
+    float scale = (d->scale > 0.1f) ? d->scale : 1.0f;
+    int32_t logical_w = (int32_t)lroundf((float)d->width / scale);
+    int32_t logical_h = (int32_t)lroundf((float)d->height / scale);
+    tr_jb_kv_int(jb, "width", logical_w > 0 ? logical_w : d->width);
+    tr_jb_kv_int(jb, "height", logical_h > 0 ? logical_h : d->height);
+    tr_jb_kv_int(jb, "pixelWidth", d->width);
+    tr_jb_kv_int(jb, "pixelHeight", d->height);
+    tr_jb_kv_int(jb, "refreshRate", d->refresh_hz > 0 ? d->refresh_hz : 60);
+    tr_jb_kv_bool(jb, "primary", primary);
+    tr_jb_kv_bool(jb, "isVirtual", true);
+    tr_jb_kv_bool(jb, "privacyMonitor", true);
+    tr_jb_obj_end(jb);
+}
+
 static void write_update_json(tr_jb_t *jb, const tr_update_info_t *upd) {
     tr_jb_obj_begin(jb);
     tr_jb_kv_str(jb, "current", TAILREMOTE_VERSION);
@@ -69,9 +88,13 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_init(&jb, 2048);
     tr_jb_obj_begin(&jb);
 
-    /* Snapshot privacy under privacy_mu before taking host->mu (lock order is
-       privacy_mu -> host->mu; the reaper may mutate the privacy state). */
-    bool privacy_active = tr_host_privacy_snapshot(host, NULL, 0);
+    /* Snapshot the per-monitor privacy map under privacy_mu before taking
+       host->mu (lock order is privacy_mu -> host->mu; the reaper may mutate the
+       privacy state). count == 0 means privacy is inactive. */
+    tr_privacy_monitor_t privacy_monitors[TR_PRIVACY_MAX_MONITORS];
+    int privacy_primary = -1;
+    int privacy_count = tr_host_privacy_monitors(host, privacy_monitors, TR_PRIVACY_MAX_MONITORS,
+                                                 &privacy_primary);
 
     /* The lock state is sampled before taking host->mu: tr_lock_is_locked()
        spawns a short-lived subprocess, which must not run under a host mutex. */
@@ -95,13 +118,67 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "localSettings", local);
 
     tr_jb_kv_arr_begin(&jb, "displays");
-    for (int i = 0; i < disp_count; ++i) {
+    if (privacy_count > 0) {
         /* Privacy is authoritative over the client's display choice: while
-           active, withhold physical outputs so the client can only pick the
-           streamed headless output (tr_host_handle_offer redirects any physical
-           request to it as well). */
-        if (privacy_active && !displays[i].headless) continue;
-        tr_host_write_display_json(&jb, &displays[i]);
+           active, expose one row per streamed privacy headless (labelled by its
+           source monitor) plus user virtual displays, withholding physical
+           outputs and the host's internal capture headless. */
+        bool any_source_primary = false;
+        for (int i = 0; i < privacy_count; ++i) {
+            for (int j = 0; j < disp_count; ++j) {
+                if (strcmp(displays[j].id, privacy_monitors[i].physical) == 0) {
+                    if (displays[j].primary) any_source_primary = true;
+                    break;
+                }
+            }
+        }
+        char emitted[TR_PRIVACY_MAX_MONITORS][64];
+        int emitted_n = 0;
+        for (int i = 0; i < privacy_count; ++i) {
+            const tr_privacy_monitor_t *m = &privacy_monitors[i];
+            const tr_display_t *src = NULL;
+            const tr_display_t *headless = NULL;
+            for (int j = 0; j < disp_count; ++j) {
+                if (strcmp(displays[j].id, m->physical) == 0) src = &displays[j];
+                if (strcmp(displays[j].id, m->headless) == 0) headless = &displays[j];
+            }
+            tr_display_t row;
+            memset(&row, 0, sizeof(row));
+            if (headless) {
+                row = *headless;
+            } else {
+                snprintf(row.id, sizeof(row.id), "%s", m->headless);
+                row.width = m->width;
+                row.height = m->height;
+                row.refresh_hz = m->fps;
+                row.scale = m->scale;
+                row.headless = true;
+            }
+            const char *label = (src && src->name[0]) ? src->name
+                                : (m->physical[0] ? m->physical : m->headless);
+            bool primary = (src && src->primary) ||
+                           (!any_source_primary && i == privacy_primary);
+            tr_host_write_privacy_display_json(&jb, &row, label, primary);
+            snprintf(emitted[emitted_n], sizeof(emitted[emitted_n]), "%s", m->headless);
+            emitted_n++;
+        }
+        for (int i = 0; i < disp_count; ++i) {
+            if (!displays[i].headless) continue;
+            if (strcmp(displays[i].id, "TAILREMOTE") == 0) continue;
+            bool is_privacy = false;
+            for (int k = 0; k < emitted_n; ++k) {
+                if (strcmp(displays[i].id, emitted[k]) == 0) {
+                    is_privacy = true;
+                    break;
+                }
+            }
+            if (is_privacy) continue;
+            tr_host_write_display_json(&jb, &displays[i]);
+        }
+    } else {
+        for (int i = 0; i < disp_count; ++i) {
+            tr_host_write_display_json(&jb, &displays[i]);
+        }
     }
     tr_jb_arr_end(&jb);
 

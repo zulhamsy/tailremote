@@ -264,14 +264,13 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
        capture targets it — otherwise the first session would capture (and
        stream) the now-empty physical output. */
     tr_host_privacy_maybe_activate(host);
-    /* Snapshot privacy under privacy_mu (the reaper may release concurrently)
-       and make it authoritative: a physical display request is redirected to
-       the headless output before the existence check and before capture targets
-       it. */
-    char privacy_headless[64] = {0};
-    if (tr_host_privacy_snapshot(host, privacy_headless, sizeof(privacy_headless)) &&
-        privacy_headless[0]) {
-        display_id = privacy_headless;
+    /* Resolve the requested display through the privacy map under privacy_mu
+       (the reaper may release concurrently) and make it authoritative: a
+       physical monitor maps to its own privacy headless before the existence
+       check and before capture targets it. */
+    char privacy_disp[64] = {0};
+    if (tr_host_privacy_effective_display(host, display_id, privacy_disp, sizeof(privacy_disp))) {
+        display_id = privacy_disp;
     }
 
     /* Verify display exists */

@@ -425,6 +425,68 @@ bool tr_host_privacy_snapshot(tr_host_t *host, char *headless_out, size_t cap) {
     return active;
 }
 
+/* Resolve a requested display through the per-monitor privacy map under
+   privacy_mu (lock order privacy_mu -> host->mu). Returns false when privacy is
+   inactive or no headless could be resolved. */
+bool tr_host_privacy_effective_display(tr_host_t *host, const char *requested, char *out,
+                                       size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!host || !out || cap == 0) return false;
+    bool resolved_ok = false;
+    pthread_mutex_lock(&host->privacy_mu);
+    if (tr_privacy_is_active(&host->privacy)) {
+        const char *resolved = tr_privacy_effective_display(&host->privacy, requested);
+        if (resolved && resolved[0]) {
+            snprintf(out, cap, "%s", resolved);
+            resolved_ok = true;
+        }
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+    return resolved_ok;
+}
+
+/* Copy the active per-monitor privacy map under privacy_mu. Returns the number
+   of entries copied (0 when inactive); primary_index may be NULL. */
+int tr_host_privacy_monitors(tr_host_t *host, tr_privacy_monitor_t *out, int cap,
+                             int *primary_index) {
+    if (primary_index) *primary_index = -1;
+    if (!host || !out || cap <= 0) return 0;
+    int count = 0;
+    pthread_mutex_lock(&host->privacy_mu);
+    if (tr_privacy_is_active(&host->privacy)) {
+        int n = host->privacy.monitors_n;
+        if (n < 0) n = 0;
+        if (n > TR_PRIVACY_MAX_MONITORS) n = TR_PRIVACY_MAX_MONITORS;
+        if (n > cap) n = cap;
+        if (n > 0) {
+            memcpy(out, host->privacy.monitors, (size_t)n * sizeof(*out));
+        }
+        if (primary_index) *primary_index = host->privacy.primary_index;
+        count = n;
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+    return count;
+}
+
+/* True while privacy is active and `id` is one of its streamed headless ids. */
+bool tr_host_privacy_is_headless(tr_host_t *host, const char *id) {
+    if (!host || !id || !id[0]) return false;
+    bool match = false;
+    pthread_mutex_lock(&host->privacy_mu);
+    if (tr_privacy_is_active(&host->privacy)) {
+        int n = host->privacy.monitors_n;
+        if (n > TR_PRIVACY_MAX_MONITORS) n = TR_PRIVACY_MAX_MONITORS;
+        for (int i = 0; i < n; ++i) {
+            if (strcmp(host->privacy.monitors[i].headless, id) == 0) {
+                match = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+    return match;
+}
+
 /* Restore the physical display once no session and no pending offer remain.
    Transient RTC disconnects keep the session counted, so this only fires on the
    last teardown. */

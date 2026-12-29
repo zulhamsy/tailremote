@@ -42,6 +42,11 @@ static g_head_t *find_head(const char *name) {
 static int g_move_fail_ws = -1; /* make moving this workspace fail */
 static int g_move_rc_all;       /* non-zero makes every move fail */
 
+/* when non-zero, ensure_headless seeds an empty placeholder workspace with this
+   id on the newly created headless (as Omarchy does in production), so a
+   workspaces list taken before creation would miss it. */
+static int g_ensure_seeds_placeholder;
+
 /* privacy-surface ops: how often draw/clear ran and the last monitor drawn */
 static int g_draw_n;
 static int g_clear_n;
@@ -107,6 +112,13 @@ static int fake_ensure_headless(const char *name, int w, int h, int fps, float s
     gh->fps = fps;
     gh->scale = scale;
     gh->created = g_ensure_created;
+
+    if (g_ensure_seeds_placeholder != 0) {
+        tr_hypr_ws_t *pw = &g_ws[g_ws_n++];
+        memset(pw, 0, sizeof(*pw));
+        pw->id = g_ensure_seeds_placeholder;
+        snprintf(pw->monitor, sizeof(pw->monitor), "%s", n);
+    }
     return 0;
 }
 
@@ -230,6 +242,7 @@ static void reset(void) {
     g_heads_n = 0;
     g_move_fail_ws = -1;
     g_move_rc_all = 0;
+    g_ensure_seeds_placeholder = 0;
     g_draw_n = 0;
     g_clear_n = 0;
     g_draw_mon[0] = '\0';
@@ -917,6 +930,22 @@ static void test_per_monitor_zero_workspaces(void) {
     assert(g_moved_n == 1);
 }
 
+/* the headless block must be learned from workspaces listed *after* the headless
+   output exists: the fake seeds the placeholder during ensure, so a list taken
+   before creation would miss it and report block 0 (skipping Super+N renumber). */
+static void test_block_learned_after_creation(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_ws(2, "eDP-1");
+    g_ensure_seeds_placeholder = 711; /* appears on the headless only after ensure */
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(p.monitors[0].headless_block == 71);
+    assert(tr_privacy_deactivate(&p) == 0);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
@@ -945,6 +974,7 @@ int main(void) {
     test_block_unavailable_continues();
     test_per_monitor_activation();
     test_per_monitor_zero_workspaces();
+    test_block_learned_after_creation();
     puts("ok");
     return 0;
 }

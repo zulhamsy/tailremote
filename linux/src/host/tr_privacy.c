@@ -215,20 +215,12 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         return -1;
     }
 
-    tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
-    int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
-    if (wn < 0) {
-        set_warn(warn, warn_cap, "could not list workspaces");
-        return -1;
-    }
-
     p->monitors_n = cnt;
     p->primary_index = primary;
     p->moved_n = 0;
 
-    /* Create one headless per non-headless monitor at that monitor's mode/scale.
-       Learn each headless's Omarchy block from the placeholder workspace Omarchy
-       placed on it, and record the workspace each source monitor is showing. */
+    /* Create one headless per non-headless monitor at that monitor's mode/scale,
+       recording the workspace each source monitor is showing. */
     for (int i = 0; i < cnt; ++i) {
         const tr_hypr_mon_t *m = &mons[idx[i]];
         tr_privacy_monitor_t *pm = &p->monitors[i];
@@ -262,13 +254,38 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
             return -1;
         }
         pm->headless_created = created;
+    }
 
-        if (p->ops->change_workspace_id) {
-            for (int j = 0; j < wn; ++j) {
-                if (ws[j].id > 0 && strcmp(ws[j].monitor, pm->headless) == 0) {
-                    pm->headless_block = (ws[j].id - 1) / 10;
-                    break;
-                }
+    /* List workspaces *after* the headless outputs exist, so the empty
+       placeholder Omarchy places on each new headless is visible and its block
+       can be learned (a list taken before creation would always find block 0 and
+       silently skip the Super+N renumbering). */
+    tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
+    int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
+    if (wn < 0) {
+        unblock_if_bound(p);
+        for (int k = 0; k < cnt; ++k) {
+            if (p->monitors[k].headless_created && p->ops->remove_headless) {
+                p->ops->remove_headless(p->monitors[k].headless);
+            }
+        }
+        memset(p->monitors, 0, sizeof(p->monitors));
+        p->monitors_n = 0;
+        p->primary_index = 0;
+        p->moved_n = 0;
+        set_warn(warn, warn_cap, "could not list workspaces");
+        return -1;
+    }
+
+    /* Omarchy gives every monitor a block of ten ids and keys Super+N on the
+       focused monitor's block; learn each headless's block from the placeholder
+       Omarchy placed on it so moved workspaces can be adopted into it. */
+    for (int i = 0; i < cnt; ++i) {
+        if (!p->ops->change_workspace_id) break;
+        for (int j = 0; j < wn; ++j) {
+            if (ws[j].id > 0 && strcmp(ws[j].monitor, p->monitors[i].headless) == 0) {
+                p->monitors[i].headless_block = (ws[j].id - 1) / 10;
+                break;
             }
         }
     }

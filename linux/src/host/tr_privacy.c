@@ -46,18 +46,6 @@ static int undo_moves(tr_privacy_t *p) {
     return fails;
 }
 
-/* True when `name` is a headless output: the privacy output, or any monitor the
-   compositor reports as headless (e.g. the host's own capture headless). Used to
-   avoid moving workspaces that already live on a virtual output. */
-static bool monitor_is_headless(const tr_hypr_mon_t *mons, int mn, const char *name) {
-    if (!name || !name[0]) return false;
-    if (strcmp(name, TR_PRIVACY_HEADLESS_NAME) == 0) return true;
-    for (int i = 0; i < mn; ++i) {
-        if (mons[i].headless && strcmp(mons[i].name, name) == 0) return true;
-    }
-    return false;
-}
-
 /* Fill out with the first monitor matching headless (true/false) from the
    monitor list, skipping one named `exclude` (the host's own capture headless,
    which recovery must never remove). Returns true when one was found. */
@@ -161,8 +149,27 @@ bool tr_privacy_marker_present(const char *path) {
     return true;
 }
 
+/* The privacy headless name for the `index`-th (0-based, in monitor order) of
+   `count` non-headless monitors: the plain name for a single monitor, the
+   numbered form otherwise. */
+static void privacy_headless_name(int count, int index, char *out, size_t cap) {
+    if (count == 1) {
+        snprintf(out, cap, "%s", TR_PRIVACY_HEADLESS_NAME);
+    } else {
+        snprintf(out, cap, "%s-%d", TR_PRIVACY_HEADLESS_PREFIX, index + 1);
+    }
+}
+
+const tr_privacy_monitor_t *tr_privacy_primary(const tr_privacy_t *p) {
+    if (!p || p->primary_index < 0 || p->primary_index >= p->monitors_n) return NULL;
+    return &p->monitors[p->primary_index];
+}
+
 const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requested) {
-    if (p && p->active && p->headless[0]) return p->headless;
+    if (p && p->active) {
+        const tr_privacy_monitor_t *m = tr_privacy_primary(p);
+        if (m && m->headless[0]) return m->headless;
+    }
     return requested;
 }
 
@@ -188,109 +195,131 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
         set_warn(warn, warn_cap, "could not list monitors");
         return -1;
     }
-    const tr_hypr_mon_t *target = NULL;
-    for (int i = 0; i < mn; ++i) {
-        if (!mons[i].headless && strcmp(mons[i].name, monitor) == 0) {
-            target = &mons[i];
+
+    /* Collect the non-headless monitors, in monitor order, and locate the
+       primary among them (the `monitor` argument). */
+    int idx[TR_PRIVACY_MAX_MONITORS];
+    int cnt = 0;
+    for (int i = 0; i < mn && cnt < TR_PRIVACY_MAX_MONITORS; ++i) {
+        if (!mons[i].headless) idx[cnt++] = i;
+    }
+    int primary = -1;
+    for (int i = 0; i < cnt; ++i) {
+        if (strcmp(mons[idx[i]].name, monitor) == 0) {
+            primary = i;
             break;
         }
     }
-    if (!target) {
+    if (primary < 0) {
         set_warn(warn, warn_cap, "target monitor not found");
         return -1;
     }
 
-    int fps = refresh_from_mode(target->mode);
-    float scale = target->scale_den > 0 ? (float)target->scale_num / (float)target->scale_den
-                                        : 1.0f;
-
-    char headless[64] = {0};
-    bool created = false;
-    if (p->ops->ensure_headless(TR_PRIVACY_HEADLESS_NAME, target->width, target->height, fps,
-                                scale, headless, sizeof(headless), &created) != 0) {
-        set_warn(warn, warn_cap, "could not create headless output");
-        return -1;
-    }
-    snprintf(p->headless, sizeof(p->headless), "%s", headless);
-    snprintf(p->target, sizeof(p->target), "%s", monitor);
-    p->moved_n = 0;
-    p->headless_created = created;
-
     tr_hypr_ws_t ws[TR_PRIVACY_MAX_WS];
     int wn = p->ops->list_workspaces(ws, TR_PRIVACY_MAX_WS);
     if (wn < 0) {
-        unblock_if_bound(p);
-        if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
-        p->headless[0] = '\0';
-        p->headless_created = false;
-        p->target[0] = '\0';
         set_warn(warn, warn_cap, "could not list workspaces");
         return -1;
     }
 
-    /* Omarchy gives every monitor a block of ten workspace ids and keys Super+N
-       on the focused monitor's block. The headless already owns a block (from
-       the workspace Omarchy placed on it); learn it so moved workspaces can be
-       adopted into that block, otherwise Super+N would never reach them. */
-    p->headless_block = 0;
-    if (p->ops->change_workspace_id) {
-        for (int i = 0; i < wn; ++i) {
-            if (ws[i].id > 0 && strcmp(ws[i].monitor, p->headless) == 0) {
-                p->headless_block = (ws[i].id - 1) / 10;
-                break;
+    p->monitors_n = cnt;
+    p->primary_index = primary;
+    p->moved_n = 0;
+
+    /* Create one headless per non-headless monitor at that monitor's mode/scale.
+       Learn each headless's Omarchy block from the placeholder workspace Omarchy
+       placed on it, and record the workspace each source monitor is showing. */
+    for (int i = 0; i < cnt; ++i) {
+        const tr_hypr_mon_t *m = &mons[idx[i]];
+        tr_privacy_monitor_t *pm = &p->monitors[i];
+        memset(pm, 0, sizeof(*pm));
+        snprintf(pm->physical, sizeof(pm->physical), "%s", m->name);
+        pm->width = m->width;
+        pm->height = m->height;
+        pm->fps = refresh_from_mode(m->mode);
+        pm->scale = m->scale_den > 0 ? (float)m->scale_num / (float)m->scale_den : 1.0f;
+        pm->active_ws = 0;
+        if (p->ops->active_workspace_id) {
+            (void)p->ops->active_workspace_id(m->name, &pm->active_ws);
+        }
+
+        char name[64];
+        privacy_headless_name(cnt, i, name, sizeof(name));
+        bool created = false;
+        if (p->ops->ensure_headless(name, pm->width, pm->height, pm->fps, pm->scale,
+                                    pm->headless, sizeof(pm->headless), &created) != 0) {
+            for (int j = 0; j < i; ++j) {
+                if (p->monitors[j].headless_created && p->ops->remove_headless) {
+                    p->ops->remove_headless(p->monitors[j].headless);
+                }
+            }
+            memset(p->monitors, 0, sizeof(p->monitors));
+            p->monitors_n = 0;
+            p->primary_index = 0;
+            p->moved_n = 0;
+            unblock_if_bound(p);
+            set_warn(warn, warn_cap, "could not create headless output");
+            return -1;
+        }
+        pm->headless_created = created;
+
+        if (p->ops->change_workspace_id) {
+            for (int j = 0; j < wn; ++j) {
+                if (ws[j].id > 0 && strcmp(ws[j].monitor, pm->headless) == 0) {
+                    pm->headless_block = (ws[j].id - 1) / 10;
+                    break;
+                }
             }
         }
     }
 
-    /* The workspace the target monitor is showing, so the client resumes it. */
-    int active_ws = 0;
-    if (p->ops->active_workspace_id) {
-        (void)p->ops->active_workspace_id(monitor, &active_ws);
-    }
-
-    /* Move workspaces off *every* non-headless monitor, not just the target, so
-       no physical output keeps showing live work. Ids are kept for now: the
-       headless's own (empty) placeholder still owns the first slot of its block,
-       so a moved workspace cannot be renumbered into that block until the
-       placeholder is released — which happens once we focus the user's
-       workspace on the headless. Each move records its origin and original id
-       for an exact restore. */
-    for (int i = 0; i < wn; ++i) {
-        if (strcmp(ws[i].monitor, p->headless) == 0) continue; /* already on ours */
-        if (monitor_is_headless(mons, mn, ws[i].monitor)) continue; /* another headless */
-        if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
-            p->ops->move_workspace(ws[i].id, p->headless) != 0) {
-            undo_moves(p);
-            unblock_if_bound(p);
-            if (created && p->ops->remove_headless) p->ops->remove_headless(p->headless);
-            p->headless[0] = '\0';
-            p->headless_created = false;
-            p->target[0] = '\0';
-            p->headless_block = 0;
-            set_warn(warn, warn_cap, "could not move a workspace to the headless output");
-            return -1;
+    /* Move each monitor's workspaces onto its own headless, recording the origin,
+       original id, and destination headless for an exact restore. */
+    for (int i = 0; i < cnt; ++i) {
+        tr_privacy_monitor_t *pm = &p->monitors[i];
+        for (int j = 0; j < wn; ++j) {
+            if (strcmp(ws[j].monitor, pm->physical) != 0) continue;
+            if (p->moved_n >= TR_PRIVACY_MAX_MOVED ||
+                p->ops->move_workspace(ws[j].id, pm->headless) != 0) {
+                undo_moves(p);
+                unblock_if_bound(p);
+                for (int k = 0; k < cnt; ++k) {
+                    if (p->monitors[k].headless_created && p->ops->remove_headless) {
+                        p->ops->remove_headless(p->monitors[k].headless);
+                    }
+                }
+                memset(p->monitors, 0, sizeof(p->monitors));
+                p->monitors_n = 0;
+                p->primary_index = 0;
+                p->moved_n = 0;
+                set_warn(warn, warn_cap, "could not move a workspace to the headless output");
+                return -1;
+            }
+            p->moved[p->moved_n].ws = ws[j].id;
+            p->moved[p->moved_n].orig_id = ws[j].id;
+            snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", ws[j].monitor);
+            snprintf(p->moved[p->moved_n].headless, sizeof(p->moved[0].headless), "%s", pm->headless);
+            p->moved_n++;
         }
-        p->moved[p->moved_n].ws = ws[i].id;
-        p->moved[p->moved_n].orig_id = ws[i].id;
-        snprintf(p->moved[p->moved_n].from, sizeof(p->moved[0].from), "%s", ws[i].monitor);
-        p->moved_n++;
     }
 
-    /* Focus the workspace the user was on, on the headless, so the streamed
-       output resumes their work (and the headless's empty placeholder is
-       released). Then adopt every moved workspace into the headless block so the
-       client's Super+N reaches it. */
-    if (active_ws > 0 && p->ops->focus_workspace) {
-        (void)p->ops->focus_workspace(active_ws);
-    }
-    if (p->headless_block > 0 && p->ops->change_workspace_id) {
-        for (int i = 0; i < p->moved_n; ++i) {
-            int orig = p->moved[i].orig_id;
-            int slot = (orig - 1) % 10;
-            if (slot < 0) slot += 10;
-            int target = p->headless_block * 10 + slot + 1;
-            if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
-                p->moved[i].ws = target;
+    /* Focus each monitor's active workspace on its headless (releasing the empty
+       placeholder), then adopt every moved workspace into that headless's block so
+       the client's Super+N reaches it. */
+    for (int i = 0; i < cnt; ++i) {
+        if (p->monitors[i].active_ws > 0 && p->ops->focus_workspace) {
+            (void)p->ops->focus_workspace(p->monitors[i].active_ws);
+        }
+        if (p->monitors[i].headless_block > 0 && p->ops->change_workspace_id) {
+            for (int j = 0; j < p->moved_n; ++j) {
+                if (strcmp(p->moved[j].headless, p->monitors[i].headless) != 0) continue;
+                int orig = p->moved[j].orig_id;
+                int slot = (orig - 1) % 10;
+                if (slot < 0) slot += 10;
+                int target = p->monitors[i].headless_block * 10 + slot + 1;
+                if (target != orig && p->ops->change_workspace_id(orig, target) == 0) {
+                    p->moved[j].ws = target;
+                }
             }
         }
     }
@@ -333,63 +362,82 @@ int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap) {
         set_warn(warn, warn_cap, "could not list monitors");
         return -1;
     }
+    int focused = -1, first = -1;
     for (int i = 0; i < mn; ++i) {
-        if (!mons[i].headless) {
-            return tr_privacy_activate(p, mons[i].name, warn, warn_cap);
+        if (mons[i].headless) continue;
+        if (first < 0) first = i;
+        if (mons[i].focused) {
+            focused = i;
+            break;
         }
     }
-    set_warn(warn, warn_cap, "no physical monitor available");
-    return -1;
+    int chosen = focused >= 0 ? focused : first;
+    if (chosen < 0) {
+        set_warn(warn, warn_cap, "no physical monitor available");
+        return -1;
+    }
+    return tr_privacy_activate(p, mons[chosen].name, warn, warn_cap);
 }
 
 int tr_privacy_deactivate(tr_privacy_t *p) {
     if (!p || !p->active || !p->ops) return 0;
-    const char *fallback = p->target[0] ? p->target : NULL;
 
-    int fails = sweep_off_headless(p, p->headless, fallback);
     int rc = 0;
-    if (fails > 0) {
-        /* Do not destroy the output: user work still sits on it. Leave it for a
-           later recovery and report the failure to the caller. */
-        rc = -1;
-    } else if (p->headless_created && p->ops->remove_headless && p->headless[0]) {
-        if (p->ops->remove_headless(p->headless) != 0) rc = -1;
+    for (int i = 0; i < p->monitors_n; ++i) {
+        const char *headless = p->monitors[i].headless;
+        const char *fallback = p->monitors[i].physical[0] ? p->monitors[i].physical : NULL;
+        int fails = sweep_off_headless(p, headless, fallback);
+        if (fails > 0) {
+            /* Do not destroy the output: user work still sits on it. Leave it for
+               a later recovery and report the failure to the caller. */
+            rc = -1;
+        } else if (p->monitors[i].headless_created && p->ops->remove_headless && headless[0]) {
+            if (p->ops->remove_headless(headless) != 0) rc = -1;
+        }
     }
 
     if (p->ops->clear_surface) p->ops->clear_surface();
     unblock_if_bound(p);
     p->active = false;
     p->moved_n = 0;
-    p->headless[0] = '\0';
-    p->headless_created = false;
-    p->target[0] = '\0';
-    p->headless_block = 0;
+    p->monitors_n = 0;
+    p->primary_index = 0;
+    memset(p->monitors, 0, sizeof(p->monitors));
     return rc;
 }
 
 int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     if (!p || !p->ops) return 0;
 
+    /* Discover the stranded privacy output. A restart has no in-memory history,
+       so this prefers the in-memory headless when present, then the privacy
+       name, then any headless (marker present). Task 4 generalizes this to every
+       TAILREMOTE-PRIV* output. */
     char headless[64];
-    snprintf(headless, sizeof(headless), "%s", p->headless);
-    bool ours = p->headless_created; /* in-memory ownership; false after a restart */
-    if (!headless[0]) {
-        if (find_monitor_named(p, TR_PRIVACY_HEADLESS_NAME, exclude_name, headless,
-                               sizeof(headless))) {
-            ours = true; /* the privacy-named output is ours */
-        } else if (find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
-            ours = true; /* marker present: the stranded output is ours */
-        } else {
-            if (p->ops->clear_surface) p->ops->clear_surface();
-            unblock_if_bound(p);
-            p->active = false;
-            p->headless_block = 0;
-            return 0; /* nothing stranded: safe to clear the marker */
-        }
+    bool ours = false;
+    if (p->monitors_n > 0 && p->monitors[0].headless[0]) {
+        snprintf(headless, sizeof(headless), "%s", p->monitors[0].headless);
+        ours = p->monitors[0].headless_created;
+    } else if (find_monitor_named(p, TR_PRIVACY_HEADLESS_NAME, exclude_name, headless,
+                                  sizeof(headless))) {
+        ours = true; /* the privacy-named output is ours */
+    } else if (find_monitor(p, true, exclude_name, headless, sizeof(headless))) {
+        ours = true; /* marker present: the stranded output is ours */
+    } else {
+        if (p->ops->clear_surface) p->ops->clear_surface();
+        unblock_if_bound(p);
+        p->active = false;
+        p->monitors_n = 0;
+        p->primary_index = 0;
+        memset(p->monitors, 0, sizeof(p->monitors));
+        return 0; /* nothing stranded: safe to clear the marker */
     }
 
     char fallback[64];
-    snprintf(fallback, sizeof(fallback), "%s", p->target);
+    fallback[0] = '\0';
+    if (p->monitors_n > 0 && p->monitors[0].physical[0]) {
+        snprintf(fallback, sizeof(fallback), "%s", p->monitors[0].physical);
+    }
     if (!fallback[0]) find_monitor(p, false, exclude_name, fallback, sizeof(fallback));
 
     int fails = sweep_off_headless(p, headless, fallback[0] ? fallback : NULL);
@@ -404,9 +452,8 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
     unblock_if_bound(p);
     p->active = false;
     p->moved_n = 0;
-    p->headless[0] = '\0';
-    p->headless_created = false;
-    p->target[0] = '\0';
-    p->headless_block = 0;
+    p->monitors_n = 0;
+    p->primary_index = 0;
+    memset(p->monitors, 0, sizeof(p->monitors));
     return rc;
 }

@@ -57,26 +57,39 @@ extern const tr_privacy_ops_t tr_privacy_hypr_ops;
 
 #define TR_PRIVACY_MAX_MOVED 64
 
-/* Distinct name for the privacy headless output. Chosen so the privacy path can
-   never remove (or be confused with) the host's own capture headless output. */
+/* One streamed headless per physical monitor. Enough for any realistic
+   multi-output desktop (and more than the 2-4 the client switcher handles). */
+#define TR_PRIVACY_MAX_MONITORS 8
+
+/* Distinct name for the privacy headless output (single-monitor case), and the
+   prefix for the numbered per-monitor outputs (multi-monitor case). Chosen so
+   the privacy path can never remove (or be confused with) the host's own capture
+   headless output. */
 #define TR_PRIVACY_HEADLESS_NAME "TAILREMOTE-PRIV"
+#define TR_PRIVACY_HEADLESS_PREFIX "TAILREMOTE-PRIV"
+
+/* One hidden physical monitor and the headless output streamed in its place. */
+typedef struct {
+    char physical[64];       /* source physical monitor hidden while active */
+    char headless[64];       /* its streamed headless output */
+    bool headless_created;   /* this controller created `headless` and owns removal */
+    int headless_block;      /* block of ten ids the headless owns (Omarchy); 0 = unknown */
+    int width, height, fps;  /* the source monitor's mode */
+    float scale;             /* the source monitor's scale */
+    int active_ws;           /* workspace the source monitor was showing at activation */
+} tr_privacy_monitor_t;
 
 typedef struct tr_privacy {
     bool active;
-    /* True when this controller created p->headless and so owns its removal.
-       Never remove an output another subsystem created. */
-    bool headless_created;
-    char headless[64];
-    char target[64]; /* physical monitor hidden while active */
-    /* Block of ten workspace ids the headless output owns (Omarchy per-monitor
-       workspaces). 0 when unknown / not renumbering: workspaces then keep their
-       ids, which is correct only when the compositor does not key Super+N on the
-       focused monitor's block. */
-    int headless_block;
+    /* One entry per non-headless monitor that was hidden, in monitor order. */
+    tr_privacy_monitor_t monitors[TR_PRIVACY_MAX_MONITORS];
+    int monitors_n;
+    int primary_index; /* index into monitors[] of the primary (target) monitor */
     struct {
         int ws;      /* id while moved (post-renumber) */
         int orig_id; /* id before activation, to restore on release */
         char from[64];
+        char headless[64];
     } moved[TR_PRIVACY_MAX_MOVED];
     int moved_n;
     const tr_privacy_ops_t *ops;
@@ -94,16 +107,20 @@ void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops);
 int tr_privacy_marker_set(const char *path, bool on); /* 0 on success */
 bool tr_privacy_marker_present(const char *path);
 
-/* Hide every physical monitor's workspaces behind a headless output created at
-   the target monitor's current mode + scale, and draw the cover on the target.
-   Workspaces on all non-headless monitors are moved (so no physical output keeps
-   showing live work); `monitor` selects the headless mode and the covered output.
-   Idempotent while active. On failure rolls back any partial change, sets a
-   human-readable warn, and returns non-zero with active == false. */
+/* The primary (target) monitor's entry, or NULL when primary_index is invalid. */
+const tr_privacy_monitor_t *tr_privacy_primary(const tr_privacy_t *p);
+
+/* Hide every physical monitor's workspaces behind one headless output per
+   non-headless monitor, each created at its source monitor's current mode +
+   scale, and draw the cover on every physical output. `monitor` names the
+   primary physical monitor (its headless is `monitors[primary_index]`). Idempotent
+   while active. On failure rolls back any partial change, sets a human-readable
+   warn, and returns non-zero with active == false. */
 int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t warn_cap);
 
-/* Activate using the first non-headless monitor as the target (its mode/scale),
-   moving workspaces off every non-headless monitor. */
+/* Activate using the focused non-headless monitor as the primary (its mode/scale),
+   else the first non-headless monitor, moving workspaces off every non-headless
+   monitor. */
 int tr_privacy_activate_default(tr_privacy_t *p, char *warn, size_t warn_cap);
 
 /* Move everything currently on the headless output back (recorded monitor, or

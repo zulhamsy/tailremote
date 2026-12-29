@@ -408,7 +408,9 @@ bool tr_host_privacy_snapshot(tr_host_t *host, char *headless_out, size_t cap) {
     pthread_mutex_lock(&host->privacy_mu);
     active = tr_privacy_is_active(&host->privacy);
     if (headless_out && cap > 0) {
-        snprintf(headless_out, cap, "%s", active ? host->privacy.headless : "");
+        const tr_privacy_monitor_t *primary = tr_privacy_primary(&host->privacy);
+        snprintf(headless_out, cap, "%s",
+                 (active && primary) ? primary->headless : "");
     }
     pthread_mutex_unlock(&host->privacy_mu);
     return active;

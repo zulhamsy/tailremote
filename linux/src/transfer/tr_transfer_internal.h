@@ -30,7 +30,7 @@ struct tr_transfer {
     pthread_t clip_thread;
     atomic_bool clip_polling;
     bool monitor_started, monitor_stop, clip_seen;
-    uint64_t clip_wake, clip_revision;
+    uint64_t clip_wake, clip_revision, clip_owner_gen;
     uint8_t *clip_frame;
     size_t clip_frame_len;
     tr_clipboard_event_cb clip_cb;

@@ -449,24 +449,24 @@ static bool portal_clip_backend_is_active(void *ctx) {
 }
 
 static int portal_clip_backend_read(void *ctx, char *mime_out, size_t mime_cap,
-                                    uint8_t **data_out, size_t *len_out, bool *is_empty_out) {
+                                    uint8_t **data_out, size_t *len_out, tr_clipboard_info_t *info) {
     (void)ctx;
-    if (is_empty_out) *is_empty_out = false;
     if (!data_out || !len_out) return -1;
     *data_out = NULL;
     *len_out = 0;
-
     tr_portal_session_t *ps = acquire_active_session();
     if (!ps) return -1;
     tr_portal_clip_t *clip = ps->clip;
-
     pthread_mutex_lock(&clip->read_mu);
-
     const char *hint = (mime_out && mime_cap > 0 && mime_out[0]) ? mime_out : NULL;
     char chosen[128] = {0};
     bool probe_initial = false;
 
     pthread_mutex_lock(&clip->mu);
+    if (info) {
+        info->session_is_owner = clip->owner.session_is_owner;
+        info->owner_gen = clip->owner_gen;
+    }
     if (clip->owner.session_is_owner && (clip->out_buf || clip->out_alt_buf)) {
         tr_clip_buf_t *self_buf = NULL;
         char self_mime[128] = {0};
@@ -511,7 +511,7 @@ static int portal_clip_backend_read(void *ctx, char *mime_out, size_t mime_cap,
         }
         const char *picked = tr_portal_clipboard_choose_mime(clip->owner.mime_mask, hint);
         if (!picked) {
-            if (is_empty_out) *is_empty_out = true;
+            if (info) info->empty = true;
             pthread_mutex_unlock(&clip->mu);
             pthread_mutex_unlock(&clip->read_mu);
             tr_portal_session_unref(ps);
@@ -562,7 +562,7 @@ static int portal_clip_backend_read(void *ctx, char *mime_out, size_t mime_cap,
         pthread_mutex_lock(&clip->mu);
         bool owner_changed = (clip->owner_gen != snap_gen);
         pthread_mutex_unlock(&clip->mu);
-        if (!owner_changed && is_empty_out) *is_empty_out = true;
+        if (!owner_changed && info) info->empty = true;
     }
 
     pthread_mutex_unlock(&clip->read_mu);

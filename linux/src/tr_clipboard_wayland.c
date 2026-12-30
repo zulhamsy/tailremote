@@ -228,8 +228,8 @@ static bool mime_list_contains(const char *list, const char *target) {
 }
 
 int tr_clipboard_read_ex(char *mime_out, size_t mime_cap, uint8_t **data_out,
-                         size_t *len_out, bool *is_empty_out) {
-    if (is_empty_out) *is_empty_out = false;
+                         size_t *len_out, tr_clipboard_info_t *info) {
+    if (info) *info = (tr_clipboard_info_t){0};
     if (!data_out || !len_out) {
         return -1;
     }
@@ -240,7 +240,7 @@ int tr_clipboard_read_ex(char *mime_out, size_t mime_cap, uint8_t **data_out,
     void *ctx = NULL;
     get_backend(&ops, &ctx);
     if (ops && ops->is_active && ops->read && ops->is_active(ctx)) {
-        return ops->read(ctx, mime_out, mime_cap, data_out, len_out, is_empty_out);
+        return ops->read(ctx, mime_out, mime_cap, data_out, len_out, info);
     }
 
     /* Probe advertised MIME types first */

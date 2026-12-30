@@ -559,3 +559,61 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         check_result.passed = False
         check_result.detail += ", restore=fail"
     return check_result
+
+
+def run_empty_clipboard_check(ws_url: str, base_url: str, status_state: dict[str, Any], wait_until: Any) -> None:
+    from .web_checks import _desktop_status
+    from .web_harness import LOOPBACK_OFFER_JS, cdp_case
+
+    previous = dict(status_state)
+    status_state.update(_desktop_status("clipboard"), platform="linux")
+    try:
+        with cdp_case(ws_url, LOOPBACK_OFFER_JS) as (cdp, _, sid, _diag):
+            cdp.call("Page.navigate", {"url": f"{base_url}/display/clipboard"}, session_id=sid)
+            wait_until(lambda: cdp.evaluate(
+                "window.__hostInput?.readyState === 'open' && document.getElementById('connection').hidden", sid
+            ), "Clipboard loopback did not connect")
+            posts = []
+
+            def record_post(method, params):
+                if method != "Network.requestWillBeSent":
+                    return
+                request = params["request"]
+                if request["method"] == "POST" and request["url"] == f"{base_url}/api/clipboard":
+                    posts.append(request.get("postData"))
+
+            cdp.on_event(record_post)
+            cdp.evaluate("""(() => {
+              const stage = document.getElementById('stage');
+              stage.focus();
+              window.pastes = 0;
+              window.__hostInput.binaryType = 'arraybuffer';
+              window.__hostInput.onmessage = ({data}) => {
+                if (data instanceof ArrayBuffer && new Uint8Array(data)[0] === 5) window.pastes++;
+              };
+              window.pasteViewerText = () => {
+                const mac = /Mac/i.test(navigator.platform);
+                const key = {code: 'KeyV', key: 'v', metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true};
+                stage.dispatchEvent(new KeyboardEvent('keydown', key));
+                const clipboardData = new DataTransfer();
+                clipboardData.setData('text/plain', 'viewer-paste');
+                const event = new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true});
+                document.activeElement.dispatchEvent(event);
+                stage.dispatchEvent(new KeyboardEvent('keyup', key));
+                if (!event.defaultPrevented) throw Error('Viewer missed paste event');
+              };
+            })()""", sid)
+            for index, frame in enumerate(([0x15], [0x12, 0, 0, 0, 0, 0]), 1):
+                cdp.evaluate(f"window.__hostInput.send(new Uint8Array({frame}))", sid)
+                cdp.evaluate(f"window.__hostInput.send(new Uint8Array([0x10, {index % 2}]))", sid)
+                wait_until(lambda: cdp.evaluate(
+                    "document.getElementById('stage').classList.contains('cursor-embedded')", sid
+                ) == bool(index % 2), "Clipboard frame did not reach viewer")
+                cdp.evaluate("window.pasteViewerText()", sid)
+                wait_until(lambda: cdp.evaluate(f"window.pastes === {index}", sid), "Paste shortcut missing")
+                expected = [] if index == 1 else [{"text": "viewer-paste"}]
+                if [json.loads(body) for body in posts] != expected:
+                    raise RuntimeError(f"Clipboard frame {frame} produced POSTs {posts!r}")
+    finally:
+        status_state.clear()
+        status_state.update(previous)

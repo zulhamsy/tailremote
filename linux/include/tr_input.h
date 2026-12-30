@@ -63,10 +63,16 @@ void tr_input_release_all(tr_input_t *in);
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
 
+typedef struct {
+    bool empty;
+    bool session_is_owner;
+    uint64_t owner_gen;
+} tr_clipboard_info_t;
+
 typedef struct tr_clipboard_backend {
     bool (*is_active)(void *ctx);
     int  (*read)(void *ctx, char *mime_out, size_t mime_cap,
-                 uint8_t **data_out, size_t *len_out, bool *is_empty_out);
+                 uint8_t **data_out, size_t *len_out, tr_clipboard_info_t *info);
     int  (*write)(void *ctx, const char *mime, const uint8_t *data, size_t len);
     int  (*write_html)(void *ctx, const char *html, size_t html_len,
                        const char *fallback_text, size_t text_len);
@@ -83,7 +89,7 @@ bool tr_clipboard_can_poll(void);
  * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */
 int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out);
 int tr_clipboard_read_ex(char *mime_out, size_t mime_cap, uint8_t **data_out,
-                         size_t *len_out, bool *is_empty_out);
+                         size_t *len_out, tr_clipboard_info_t *info);
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len);
 int tr_clipboard_write_html(const char *html, size_t html_len,
                             const char *fallback_text, size_t text_len);

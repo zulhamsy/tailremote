@@ -694,6 +694,7 @@ if(BUILD_TESTING)
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
   target_link_libraries(test_portal_pipewire PRIVATE
+    tailhttp
     PkgConfig::WAYLAND_CLIENT
     dl
     pthread

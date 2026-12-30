@@ -98,8 +98,9 @@ static size_t files_frame(tr_transfer_t *t, const uint8_t *data, size_t len, uin
 
 static int snapshot(tr_transfer_t *t, uint8_t **data, size_t *len, char mime[128]) {
     strcpy(mime, "text/uri-list");
-    bool empty = false;
-    if (tr_clipboard_read_ex(mime, 128, data, len, &empty) != 0) {
+    tr_clipboard_info_t info;
+    if (tr_clipboard_read_ex(mime, 128, data, len, &info) != 0) {
+        bool empty = info.empty;
         if (!empty && !tr_clipboard_has_event_backend()) {
             const char *args[] = {"wl-paste", "--list-types", NULL};
             char *message = NULL;
@@ -117,7 +118,12 @@ static int snapshot(tr_transfer_t *t, uint8_t **data, size_t *len, char mime[128
         *len = 0;
         mime[0] = 0;
     }
-    bool changed = !t->clip_seen || strcmp(t->clip_mime, mime) || t->clip_len != *len ||
+    if (info.session_is_owner) {
+        free(*data);
+        return -1;
+    }
+    bool changed = !t->clip_seen || info.owner_gen != t->clip_owner_gen ||
+                   strcmp(t->clip_mime, mime) || t->clip_len != *len ||
                    (*len && memcmp(t->clip_data, *data, *len));
     if (changed) {
         free(t->clip_frame);
@@ -127,6 +133,7 @@ static int snapshot(tr_transfer_t *t, uint8_t **data, size_t *len, char mime[128
         t->clip_data = *data;
         t->clip_len = *len;
         snprintf(t->clip_mime, sizeof(t->clip_mime), "%s", mime);
+        t->clip_owner_gen = info.owner_gen;
         t->clip_seen = true;
     } else {
         free(*data);
@@ -141,7 +148,7 @@ uint8_t *tr_transfer_encode_clipboard(tr_transfer_t *t, const char *mime,
     uint8_t *frame = malloc(65542);
     if (frame) {
         if (!strcmp(mime, "text/uri-list")) *size = files_frame(t, data, len, frame);
-        if (!*size && len && (!strncmp(mime, "text/plain", 10) || !strcmp(mime, "UTF8_STRING"))) {
+        if (!*size && (!len || !strncmp(mime, "text/plain", 10) || !strcmp(mime, "UTF8_STRING"))) {
             frame[0] = 0x12;
             frame[1] = len > 65536 ? 1 : 0;
             size_t bytes = len > 65536 ? 0 : len;
@@ -193,7 +200,8 @@ void tr_transfer_clipboard_suppress(tr_transfer_t *t) {
     uint8_t *data = NULL;
     size_t len = 0;
     char mime[128];
-    if (atomic_load(&t->clip_polling)) (void)snapshot(t, &data, &len, mime);
+    if (atomic_load(&t->clip_polling) && !tr_clipboard_has_event_backend())
+        (void)snapshot(t, &data, &len, mime);
     pthread_mutex_unlock(&t->clip_mu);
 }
 

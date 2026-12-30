@@ -112,6 +112,17 @@ static void ops_clear_surface(void) {
     tr_privacy_surface_clear_all();
 }
 
+/* Apply or clear the per-headless workspace orientation rule through hyprctl
+   eval. Best-effort: the controller logs a non-zero return but never fails
+   activation, deactivate, or recovery on it. */
+static int ops_set_headless_orientation(const char *headless, bool vertical) {
+    char expr[512];
+    if (tr_hypr_workspace_orientation_lua(expr, sizeof(expr), headless, vertical) != 0) {
+        return -1;
+    }
+    return tr_hypr_run_eval(expr, NULL, NULL);
+}
+
 const tr_privacy_ops_t tr_privacy_hypr_ops = {
     tr_hypr_list_monitors,
     tr_hypr_list_workspaces,
@@ -127,4 +138,6 @@ const tr_privacy_ops_t tr_privacy_hypr_ops = {
        the root tailremote-guard service while privacy is active. */
     ops_block_input,
     ops_unblock_input,
+    /* Per-headless workspace layout orientation for portrait monitors. */
+    ops_set_headless_orientation,
 };

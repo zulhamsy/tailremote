@@ -58,6 +58,12 @@ static int g_block_n;
 static int g_unblock_n;
 static int g_block_rc;
 
+/* orientation-rule calls, in order: headless name + direction, and return code */
+static int g_orient_n;
+static char g_orient_name[16][64];
+static bool g_orient_vertical[16];
+static int g_orient_rc;
+
 /* Omarchy per-monitor blocks: the reported active workspace, focus calls,
    renumber calls {from,to}, and an ordered event log (m/f/c) that pins the
    focus-before-renumber order which avoids the headless placeholder collision. */
@@ -160,6 +166,16 @@ static void fake_clear_surface(void) {
     g_clear_n++;
 }
 
+static int fake_set_headless_orientation(const char *headless, bool vertical) {
+    if (g_orient_n < 16) {
+        snprintf(g_orient_name[g_orient_n], sizeof(g_orient_name[0]), "%s",
+                 headless ? headless : "");
+        g_orient_vertical[g_orient_n] = vertical;
+        g_orient_n++;
+    }
+    return g_orient_rc;
+}
+
 static int fake_block_input(void) {
     g_block_n++;
     ev("b");
@@ -245,6 +261,7 @@ static const tr_privacy_ops_t fake_ops = {
     fake_change_workspace_id,
     fake_block_input,
     fake_unblock_input,
+    fake_set_headless_orientation,
 };
 
 /* ---- helpers -------------------------------------------------------------- */
@@ -273,6 +290,10 @@ static void reset(void) {
     g_block_n = 0;
     g_unblock_n = 0;
     g_block_rc = 0;
+    g_orient_n = 0;
+    memset(g_orient_name, 0, sizeof(g_orient_name));
+    memset(g_orient_vertical, 0, sizeof(g_orient_vertical));
+    g_orient_rc = 0;
     g_active_ws = 0;
     g_focus_n = 0;
     g_focus_ws = 0;
@@ -1706,6 +1727,64 @@ static void test_recover_malformed_map_fallback(void) {
     rmdir(dir);
 }
 
+/* orientation rule applied per headless from the source monitor dimensions and
+   cleared on deactivate. */
+static void test_orientation_rule_applied_and_cleared(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-3", false, 1080, 1920, "1080x1920@60", 1, 1);
+    add_ws(2, "eDP-1");
+    add_ws(5, "DP-3");
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate(&p, "DP-3", warn, sizeof warn) == 0);
+    assert(g_orient_n == 2);
+    assert(strcmp(g_orient_name[0], "TAILREMOTE-PRIV-1") == 0 && !g_orient_vertical[0]);
+    assert(strcmp(g_orient_name[1], "TAILREMOTE-PRIV-2") == 0 && g_orient_vertical[1]);
+    assert(tr_privacy_deactivate(&p) == 0);
+    assert(g_orient_n == 4);
+    assert(strcmp(g_orient_name[2], "TAILREMOTE-PRIV-1") == 0 && !g_orient_vertical[2]);
+    assert(strcmp(g_orient_name[3], "TAILREMOTE-PRIV-2") == 0 && !g_orient_vertical[3]);
+}
+
+static void test_orientation_rule_cleared_on_rollback_and_recover(void) {
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-3", false, 1080, 1920, "1080x1920@60", 1, 1);
+    add_ws(11, "eDP-1");
+    g_move_rc_all = -1;
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) != 0);
+    assert(g_orient_n == 4);
+    assert(!g_orient_vertical[2] && !g_orient_vertical[3]);
+
+    reset();
+    add_mon("eDP-1", false, 1920, 1080, "1920x1080@60", 1, 1);
+    add_mon("DP-3", false, 1080, 1920, "1080x1920@60", 1, 1);
+    add_mon("TAILREMOTE-PRIV-2", true, 1080, 1920, "1080x1920@60", 1, 1);
+    add_ws(21, "TAILREMOTE-PRIV-2");
+    tr_privacy_init(&p, &fake_ops);
+    assert(tr_privacy_recover(&p, "TAILREMOTE") == 0);
+    assert(g_orient_n == 1);
+    assert(strcmp(g_orient_name[0], "TAILREMOTE-PRIV-2") == 0 && !g_orient_vertical[0]);
+}
+
+static void test_orientation_rule_failure_does_not_abort_activation(void) {
+    reset();
+    add_mon("DP-3", false, 1080, 1920, "1080x1920@60", 1, 1);
+    add_ws(5, "DP-3");
+    g_orient_rc = -1;
+    tr_privacy_t p;
+    tr_privacy_init(&p, &fake_ops);
+    char warn[160] = {0};
+    assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(tr_privacy_is_active(&p));
+    assert(g_orient_n >= 1);
+}
+
 int main(void) {
     test_marker();
     test_activate_deactivate();
@@ -1753,6 +1832,9 @@ int main(void) {
     test_recover_missing_map_named_blocks();
     test_recover_partial_map();
     test_recover_malformed_map_fallback();
+    test_orientation_rule_applied_and_cleared();
+    test_orientation_rule_cleared_on_rollback_and_recover();
+    test_orientation_rule_failure_does_not_abort_activation();
     puts("ok");
     return 0;
 }

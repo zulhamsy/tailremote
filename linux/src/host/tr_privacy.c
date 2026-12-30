@@ -105,6 +105,19 @@ static void unblock_if_bound(tr_privacy_t *p) {
     if (p->ops && p->ops->unblock_input) p->ops->unblock_input();
 }
 
+/* Apply/clear a headless output's workspace orientation rule if the op is bound.
+   Best-effort: a failure is logged to stderr and never aborts activation,
+   rollback, deactivate, or recovery. */
+static void set_orientation_best_effort(tr_privacy_t *p, const char *headless, bool vertical) {
+    if (!p || !p->ops || !p->ops->set_headless_orientation) return;
+    if (!headless || !headless[0]) return;
+    int rc = p->ops->set_headless_orientation(headless, vertical);
+    if (rc != 0) {
+        fprintf(stderr, "privacy: could not %s orientation rule for %s (rc=%d)\n",
+                vertical ? "apply" : "clear", headless, rc);
+    }
+}
+
 void tr_privacy_init(tr_privacy_t *p, const tr_privacy_ops_t *ops) {
     if (!p) return;
     memset(p, 0, sizeof(*p));
@@ -328,10 +341,13 @@ const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requ
    activation state (ops and marker_path survive), release any input grab, and
    remove the attempt's marker only when none existed before this attempt. */
 static void rollback_activation(tr_privacy_t *p, int headless_count, bool had_marker_before) {
-    if (p->ops && p->ops->remove_headless) {
+    if (p->ops) {
         for (int k = 0; k < headless_count && k < TR_PRIVACY_MAX_MONITORS; ++k) {
-            if (p->monitors[k].headless_created && p->monitors[k].headless[0]) {
-                (void)p->ops->remove_headless(p->monitors[k].headless);
+            const char *headless = p->monitors[k].headless;
+            if (!headless[0]) continue;
+            set_orientation_best_effort(p, headless, false);
+            if (p->monitors[k].headless_created && p->ops->remove_headless) {
+                (void)p->ops->remove_headless(headless);
             }
         }
     }
@@ -421,6 +437,7 @@ int tr_privacy_activate(tr_privacy_t *p, const char *monitor, char *warn, size_t
             return -1;
         }
         pm->headless_created = created;
+        set_orientation_best_effort(p, pm->headless, pm->height > pm->width);
     }
 
     /* List workspaces *after* the headless outputs exist, so the empty
@@ -632,8 +649,16 @@ int tr_privacy_deactivate(tr_privacy_t *p) {
             /* Do not destroy the output: user work still sits on it. Leave it for
                a later recovery and report the failure to the caller. */
             rc = -1;
-        } else if (p->monitors[i].headless_created && p->ops->remove_headless && headless[0]) {
-            if (p->ops->remove_headless(headless) != 0) rc = -1;
+        } else {
+            bool removed_ok = true;
+            if (p->monitors[i].headless_created && p->ops->remove_headless && headless[0]) {
+                if (p->ops->remove_headless(headless) != 0) removed_ok = false;
+            }
+            if (!removed_ok) {
+                rc = -1;
+            } else {
+                set_orientation_best_effort(p, headless, false);
+            }
         }
     }
 
@@ -759,8 +784,16 @@ int tr_privacy_recover(tr_privacy_t *p, const char *exclude_name) {
         int fails = sweep_off_headless(p, heads[i], dest[0] ? dest : NULL, dest_index);
         if (fails > 0) {
             rc = -1; /* leave the output and the marker: a later start retries */
-        } else if (p->ops->remove_headless) {
-            if (p->ops->remove_headless(heads[i]) != 0) rc = -1;
+        } else {
+            bool removed_ok = true;
+            if (p->ops->remove_headless) {
+                if (p->ops->remove_headless(heads[i]) != 0) removed_ok = false;
+            }
+            if (!removed_ok) {
+                rc = -1; /* leave the rule in place alongside the output */
+            } else {
+                set_orientation_best_effort(p, heads[i], false);
+            }
         }
     }
 

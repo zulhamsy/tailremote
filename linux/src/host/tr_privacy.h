@@ -48,6 +48,12 @@ typedef struct {
        to the real guard client in Task 7. */
     int (*block_input)(void);
     void (*unblock_input)(void);
+    /* Per-headless workspace layout orientation (optional; may be NULL).
+       Applies the portrait/landscape workspace orientation rule for `headless`
+       (vertical when the source physical monitor is taller than wide) or clears
+       it (vertical=false). Best-effort: non-zero is logged and never fails
+       activation, deactivate, or recovery. */
+    int (*set_headless_orientation)(const char *headless, bool vertical);
 } tr_privacy_ops_t;
 
 /* Production ops backed by tr_hypr + tr_capture. Declared here so the host can

@@ -107,11 +107,31 @@ static void test_parse_monitors_transform(void) {
     assert(m[4].width == 1920 && m[4].height == 1080);
 }
 
+static void test_workspace_orientation_lua(void) {
+    char buf[512];
+    assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "TAILREMOTE-PRIV-2", true) == 0);
+    assert(strstr(buf, "_G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"]") != NULL);
+    assert(strstr(buf, "workspace = \"m[TAILREMOTE-PRIV-2]\"") != NULL);
+    assert(strstr(buf, "orientation = \"top\"") != NULL);
+    assert(strstr(buf, "direction = \"down\"") != NULL);
+
+    assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "TAILREMOTE-PRIV-2", false) == 0);
+    assert(strstr(buf, ":set_enabled(false)") != NULL);
+    assert(strstr(buf, "__tailremote_wsrule_TAILREMOTE-PRIV-2") != NULL);
+    assert(strstr(buf, "orientation") == NULL);
+
+    assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "bad\"name", true) == -1);
+    assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "", true) == -1);
+    assert(tr_hypr_workspace_orientation_lua(buf, 8, "TAILREMOTE-PRIV", true) == -1);
+    assert(tr_hypr_workspace_orientation_lua(NULL, 0, "TAILREMOTE-PRIV", true) == -1);
+}
+
 int main(void) {
     test_parse_workspaces();
     test_parse_monitors();
     test_parse_monitors_focused();
     test_parse_monitors_transform();
+    test_workspace_orientation_lua();
     puts("ok");
     return 0;
 }

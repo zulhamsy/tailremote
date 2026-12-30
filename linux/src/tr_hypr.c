@@ -33,6 +33,38 @@ int tr_hypr_run_eval(const char *lua_expr, char **out, size_t *out_len) {
     return tr_hypr_run(argv, out, out_len);
 }
 
+int tr_hypr_workspace_orientation_lua(char *out, size_t cap,
+                                      const char *monitor, bool vertical) {
+    if (!out || cap == 0 || !monitor || !monitor[0]) {
+        return -1;
+    }
+    for (const unsigned char *p = (const unsigned char *)monitor; *p; ++p) {
+        bool ok = (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+                  (*p >= '0' && *p <= '9') || *p == '-' || *p == '_';
+        if (!ok) {
+            return -1;
+        }
+    }
+    int n;
+    if (vertical) {
+        n = snprintf(out, cap,
+                     "_G[\"__tailremote_wsrule_%s\"] = hl.workspace_rule({ "
+                     "workspace = \"m[%s]\", layout_opts = { orientation = "
+                     "\"top\", direction = \"down\" } })",
+                     monitor, monitor);
+    } else {
+        n = snprintf(out, cap,
+                     "local r = _G[\"__tailremote_wsrule_%s\"]; if r then "
+                     "r:set_enabled(false); _G[\"__tailremote_wsrule_%s\"] = "
+                     "nil end",
+                     monitor, monitor);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return 0;
+}
+
 /* Reduce a floating-point scale to a small integer ratio: scale = num / den. */
 static void scale_to_ratio(double scale, int *num, int *den) {
     if (!(scale > 0.0)) {

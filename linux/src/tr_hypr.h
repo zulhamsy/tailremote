@@ -15,6 +15,14 @@ int tr_hypr_run(char *const argv[], char **out, size_t *out_len);
 /* Run `hyprctl eval <lua_expr>`. Returns 0 on success. */
 int tr_hypr_run_eval(const char *lua_expr, char **out, size_t *out_len);
 
+/* Build a Hyprland Lua chunk for a per-monitor headless workspace orientation
+   rule. vertical=true creates/updates the rule and stores its handle in
+   _G["__tailremote_wsrule_<monitor>"]; vertical=false disables that stored
+   handle and clears the global. Returns 0 on success, -1 on invalid/NULL
+   args, a monitor name outside [A-Za-z0-9_-], or insufficient buffer. */
+int tr_hypr_workspace_orientation_lua(char *out, size_t cap,
+                                      const char *monitor, bool vertical);
+
 typedef struct {
     int  id;
     char monitor[64];

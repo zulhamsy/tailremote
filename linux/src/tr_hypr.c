@@ -48,10 +48,12 @@ int tr_hypr_workspace_orientation_lua(char *out, size_t cap,
     int n;
     if (vertical) {
         n = snprintf(out, cap,
+                     "local r = _G[\"__tailremote_wsrule_%s\"]; "
+                     "if r then r:set_enabled(false) end; "
                      "_G[\"__tailremote_wsrule_%s\"] = hl.workspace_rule({ "
-                     "workspace = \"m[%s]\", layout_opts = { orientation = "
-                     "\"top\", direction = \"down\" } })",
-                     monitor, monitor);
+                     "workspace = \"m[%s]\", layout_opts = { orientation = \"top\", "
+                     "direction = \"down\" } })",
+                     monitor, monitor, monitor);
     } else {
         n = snprintf(out, cap,
                      "local r = _G[\"__tailremote_wsrule_%s\"]; if r then "
@@ -60,6 +62,7 @@ int tr_hypr_workspace_orientation_lua(char *out, size_t cap,
                      monitor, monitor);
     }
     if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
         return -1;
     }
     return 0;

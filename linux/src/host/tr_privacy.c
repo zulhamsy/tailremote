@@ -337,9 +337,10 @@ const char *tr_privacy_effective_display(const tr_privacy_t *p, const char *requ
     return primary ? primary->headless : NULL;
 }
 
-/* Remove headless outputs created by this activation, reset the controller's
-   activation state (ops and marker_path survive), release any input grab, and
-   remove the attempt's marker only when none existed before this attempt. */
+/* Clear workspace orientation rules and remove headless outputs created by this
+   activation, reset the controller's activation state (ops and marker_path
+   survive), release any input grab, and remove the attempt's marker only when
+   none existed before this attempt. */
 static void rollback_activation(tr_privacy_t *p, int headless_count, bool had_marker_before) {
     if (p->ops) {
         for (int k = 0; k < headless_count && k < TR_PRIVACY_MAX_MONITORS; ++k) {

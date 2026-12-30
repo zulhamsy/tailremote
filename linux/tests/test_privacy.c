@@ -542,10 +542,12 @@ static void test_deactivate_keeps_output_on_move_failure(void) {
     char warn[160] = {0};
 
     assert(tr_privacy_activate_default(&p, warn, sizeof warn) == 0);
+    assert(g_orient_n == 1);
     g_move_fail_ws = 2; /* the restore move now fails */
     assert(tr_privacy_deactivate(&p) != 0);
     assert(g_removed == 0);                              /* output kept */
     assert(strcmp(g_ws[0].monitor, TR_PRIVACY_HEADLESS_NAME) == 0); /* work preserved */
+    assert(g_orient_n == 1); /* rule left in place for the surviving headless */
 }
 
 /* unknown target and no physical monitor are both clean failures. */

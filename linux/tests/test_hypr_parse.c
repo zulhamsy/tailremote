@@ -110,19 +110,24 @@ static void test_parse_monitors_transform(void) {
 static void test_workspace_orientation_lua(void) {
     char buf[512];
     assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "TAILREMOTE-PRIV-2", true) == 0);
-    assert(strstr(buf, "_G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"]") != NULL);
-    assert(strstr(buf, "workspace = \"m[TAILREMOTE-PRIV-2]\"") != NULL);
-    assert(strstr(buf, "orientation = \"top\"") != NULL);
-    assert(strstr(buf, "direction = \"down\"") != NULL);
+    assert(strcmp(buf,
+                  "local r = _G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"]; "
+                  "if r then r:set_enabled(false) end; "
+                  "_G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"] = hl.workspace_rule({ "
+                  "workspace = \"m[TAILREMOTE-PRIV-2]\", layout_opts = { orientation = \"top\", "
+                  "direction = \"down\" } })") == 0);
 
     assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "TAILREMOTE-PRIV-2", false) == 0);
-    assert(strstr(buf, ":set_enabled(false)") != NULL);
-    assert(strstr(buf, "__tailremote_wsrule_TAILREMOTE-PRIV-2") != NULL);
-    assert(strstr(buf, "orientation") == NULL);
+    assert(strcmp(buf,
+                  "local r = _G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"]; "
+                  "if r then r:set_enabled(false); "
+                  "_G[\"__tailremote_wsrule_TAILREMOTE-PRIV-2\"] = nil end") == 0);
 
     assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "bad\"name", true) == -1);
     assert(tr_hypr_workspace_orientation_lua(buf, sizeof(buf), "", true) == -1);
+    buf[0] = 'x';
     assert(tr_hypr_workspace_orientation_lua(buf, 8, "TAILREMOTE-PRIV", true) == -1);
+    assert(buf[0] == '\0');
     assert(tr_hypr_workspace_orientation_lua(NULL, 0, "TAILREMOTE-PRIV", true) == -1);
 }
 

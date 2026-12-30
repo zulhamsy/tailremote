@@ -6,38 +6,7 @@ import copy
 import time
 
 from .cdp import CDPClient
-from .web_harness import Diagnostics, open_cdp_target
-
-
-_LOOPBACK_OFFER_JS = """
-  const fetchApi = window.fetch;
-  let tick = 0;
-  window.fetch = async (path, options) => {
-    if (path !== '/api/offer') return fetchApi(path, options);
-    const host = new RTCPeerConnection();
-    window.__loopbackHostPc = host;
-    const canvas = document.createElement('canvas');
-    canvas.width = 640;
-    canvas.height = 360;
-    const ctx = canvas.getContext('2d');
-    const paint = () => {
-      tick = (tick + 1) % 360;
-      ctx.fillStyle = `hsl(${tick}, 70%, 45%)`;
-      ctx.fillRect(0, 0, 640, 360);
-    };
-    paint();
-    const stream = canvas.captureStream(15);
-    setInterval(paint, 66);
-    await host.setRemoteDescription({ type: 'offer', sdp: JSON.parse(options.body).sdp });
-    host.addTrack(stream.getVideoTracks()[0], stream);
-    const gathered = new Promise((resolve) => {
-      host.onicecandidate = (e) => { if (!e.candidate) resolve(); };
-    });
-    await host.setLocalDescription(await host.createAnswer());
-    await gathered;
-    return Response.json({ sessionID: 'autoplay-loopback', sdp: host.localDescription.sdp });
-  };
-"""
+from .web_harness import LOOPBACK_JS, LOOPBACK_OFFER_JS, assert_no_browser_errors, cdp_case
 
 
 def _click_point(cdp: CDPClient, session: str, x: float, y: float) -> None:
@@ -71,6 +40,8 @@ def _wait_for_snapshot(cdp: CDPClient, session: str, pred, label: str, timeout: 
                 spinnerDisplay: spinner ? getComputedStyle(spinner).display : '',
                 playIconDisplay: playIcon ? getComputedStyle(playIcon).display : '',
                 paused: video.paused,
+                muted: video.muted,
+                plays: window.__gesturePlays || [],
                 readyState: video.readyState,
                 videoWidth: video.videoWidth,
                 blockedCount: window.__playBlockedCount || 0,
@@ -84,6 +55,53 @@ def _wait_for_snapshot(cdp: CDPClient, session: str, pred, label: str, timeout: 
             return last
         time.sleep(0.05)
     raise RuntimeError(f"[{label}] Timed out waiting for state: {last!r}")
+
+
+def _check_audio_gestures(cdp: CDPClient, session: str, label: str) -> None:
+    def touch(kind, *points):
+        cdp.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session_id=session)
+
+    dock = cdp.evaluate("""(() => {
+      window.__gesturePlays = [];
+      window.__pauseOnUnmute = true;
+      window.__releases = [];
+      window.addEventListener('pointerup', e => window.__releases.push(e.isPrimary), true);
+      const r = document.getElementById('mouseWheel').getBoundingClientRect();
+      const x = r.x + r.width / 2, y = r.y + r.height / 2;
+      if (!document.elementFromPoint(x, y)?.closest('#mouseDock')) throw Error('Mouse dock unavailable');
+      return {x, y};
+    })()""", session)
+    for first, second, target in [(1, 2, {"x": 235, "y": 360}), (2, 1, {"x": 235, "y": 360}), (2, 1, dock)]:
+        a = {"id": first, "x": 155, "y": 360}
+        b = {"id": second, **target}
+        touch("touchStart", a)
+        touch("touchStart", a, b)
+        touch("touchMove", {**a, "x": 80}, b)
+        touch("touchEnd")
+    releases = cdp.evaluate("window.__releases", session)
+    if releases != [True, False, False, True, False, True]:
+        raise RuntimeError(f"[{label}] Unexpected pinch release order: {releases}")
+
+    touch("touchStart", {"id": 1, "x": 195, "y": 360})
+    if not cdp.evaluate("!window.__gesturePlays.length && document.getElementById('screen').muted && !document.getElementById('screen').paused", session):
+        raise RuntimeError(f"[{label}] Premature unmute during pinch or touch down")
+    touch("touchEnd")
+    recovered = _wait_for_snapshot(cdp, session, lambda s: len(s["plays"]) >= 2 and not s["paused"], label)
+    if recovered["plays"] != ["unmuted", "muted"] or not recovered["muted"] or recovered["sawResumePrompt"]:
+        raise RuntimeError(f"[{label}] Muted playback recovery failed: {recovered!r}")
+
+    cdp.evaluate("window.__pauseOnUnmute = false; window.__gesturePlays = []", session)
+    _click_point(cdp, session, 195, 360)
+    plays = cdp.evaluate("window.__gesturePlays", session)
+    if plays != ["unmuted"]:
+        raise RuntimeError(f"[{label}] Unexpected mouse click play calls: {plays}")
+
+    cdp.evaluate("window.__pauseOnUnmute = true; window.__blockMuted = true; window.__gesturePlays = []", session)
+    touch("touchStart", {"id": 1, "x": 195, "y": 360})
+    touch("touchEnd")
+    blocked = _wait_for_snapshot(cdp, session, lambda s: s["resumeNeeded"] and not s["btnHidden"], label)
+    if blocked["plays"] != ["unmuted", "muted"] or not blocked["paused"]:
+        raise RuntimeError(f"[{label}] Unexpected blocked playback state: {blocked!r}")
 
 
 def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None:
@@ -169,7 +187,18 @@ def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None
               const origPlay = HTMLMediaElement.prototype.play;
               HTMLMediaElement.prototype.play = function () {
                 if (this.id === 'screen' && !this.muted) {
+                  if (window.__gesturePlays) {
+                    window.__gesturePlays.push('unmuted');
+                    if (!window.__pauseOnUnmute) return Promise.reject(new DOMException('blocked', 'NotAllowedError'));
+                    this.pause();
+                    return new Promise((_, reject) => setTimeout(() =>
+                      reject(new DOMException('unmute blocked', 'NotAllowedError')), 350));
+                  }
                   return Promise.reject(new DOMException('unmuted autoplay blocked', 'NotAllowedError'));
+                }
+                if (this.id === 'screen' && window.__gesturePlays) {
+                  window.__gesturePlays.push('muted');
+                  if (window.__blockMuted) return Promise.reject(new DOMException('blocked', 'NotAllowedError'));
                 }
                 return origPlay.apply(this, arguments);
               };
@@ -203,14 +232,12 @@ def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None
         for label, inject_js, mode in cases:
             status_state.clear()
             status_state.update(copy.deepcopy(base_status))
-            cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-            target, session = open_cdp_target(cdp)
-            diag = Diagnostics()
-            cdp.on_event(diag.handle_event)
-            try:
-                cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-                    "source": _LOOPBACK_OFFER_JS + "\n" + inject_js,
-                }, session_id=session)
+            with cdp_case(ws_url, LOOPBACK_OFFER_JS + "\n" + inject_js) as (cdp, _target, session, diag):
+                if mode == "none":
+                    cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}, session_id=session)
+                    cdp.call("Emulation.setDeviceMetricsOverride", {
+                        "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True,
+                    }, session_id=session)
                 cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
 
                 if mode == "none":
@@ -222,6 +249,7 @@ def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None
                     )
                     if playing["sawResumePrompt"] or playing["resumeNeeded"] or not playing["btnHidden"]:
                         raise RuntimeError(f"[{label}] Resume prompt unexpectedly shown on normal autoplay: {playing!r}")
+                    _check_audio_gestures(cdp, session, label)
                 else:
                     blocked = _wait_for_snapshot(
                         cdp,
@@ -298,20 +326,7 @@ def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None
                         if not frame_ok:
                             raise RuntimeError(f"[{label}] Video did not present frames after resume click: {resumed!r}")
 
-                with diag.lock:
-                    errors = (
-                        [f"console.error: {e}" for e in diag.console_errors]
-                        + [f"pageerror: {e}" for e in diag.page_errors]
-                        + [f"http: {e}" for e in diag.http_errors]
-                    )
-                if errors:
-                    raise RuntimeError(f"[{label}] Unexpected browser errors: {errors!r}")
-            finally:
-                try:
-                    cdp.call("Target.closeTarget", {"targetId": target})
-                except Exception:
-                    pass
-                cdp.close()
+                assert_no_browser_errors(diag, label)
 
         _run_delayed_play_check(ws_url, url, status_state, base_status)
         _run_abort_error_no_prompt_check(ws_url, url, status_state, base_status)
@@ -323,62 +338,45 @@ def run_autoplay_resume_check(ws_url: str, url: str, status_state: dict) -> None
         status_state.update(saved_status)
 
 
-def _check_diag_errors(diag: Diagnostics, label: str) -> None:
-    with diag.lock:
-        errors = (
-            [f"console.error: {e}" for e in diag.console_errors]
-            + [f"pageerror: {e}" for e in diag.page_errors]
-            + [f"http: {e}" for e in diag.http_errors]
-        )
-    if errors:
-        raise RuntimeError(f"[{label}] Unexpected browser errors: {errors!r}")
-
-
 def _run_delayed_play_check(ws_url: str, url: str, status_state: dict, base_status: dict) -> None:
     label = "delayed_muted_play_no_false_prompt"
     status_state.clear()
     status_state.update(copy.deepcopy(base_status))
-    cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-    target, session = open_cdp_target(cdp)
-    diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
-    try:
-        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": _LOOPBACK_OFFER_JS + """
-              localStorage.removeItem('tailremote.display.autoplay-resume');
-              document.addEventListener('DOMContentLoaded', () => {
-                const v = document.getElementById('screen');
-                if (v) v.autoplay = false;
-                const overlay = document.getElementById('connection');
-                const btn = document.getElementById('resumeVideo');
-                const sub = document.getElementById('connectionSub');
-                const record = () => {
-                  if ((overlay && overlay.classList.contains('resume-needed')) || (btn && !btn.hidden)) {
-                    window.__sawResumePrompt = true;
-                  }
-                  if (sub && !sub.hidden && /starting video/i.test(sub.textContent || '')) {
-                    window.__sawStartingVideo = true;
-                  }
-                };
-                if (overlay) new MutationObserver(record).observe(overlay, { attributes: true, childList: true, characterData: true, subtree: true });
-              }, { capture: true });
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function () {
-                if (this.id === 'screen' && !this.muted) {
-                  return Promise.reject(new DOMException('unmuted autoplay blocked', 'NotAllowedError'));
-                }
-                if (this.id === 'screen' && this.muted && !window.__delayedOnce) {
-                  window.__delayedOnce = true;
-                  const self = this;
-                  const args = arguments;
-                  return new Promise((resolve, reject) => {
-                    setTimeout(() => origPlay.apply(self, args).then(resolve, reject), 5300);
-                  });
-                }
-                return origPlay.apply(this, arguments);
-              };
-            """,
-        }, session_id=session)
+    init_js = LOOPBACK_OFFER_JS + """
+      localStorage.removeItem('tailremote.display.autoplay-resume');
+      document.addEventListener('DOMContentLoaded', () => {
+        const v = document.getElementById('screen');
+        if (v) v.autoplay = false;
+        const overlay = document.getElementById('connection');
+        const btn = document.getElementById('resumeVideo');
+        const sub = document.getElementById('connectionSub');
+        const record = () => {
+          if ((overlay && overlay.classList.contains('resume-needed')) || (btn && !btn.hidden)) {
+            window.__sawResumePrompt = true;
+          }
+          if (sub && !sub.hidden && /starting video/i.test(sub.textContent || '')) {
+            window.__sawStartingVideo = true;
+          }
+        };
+        if (overlay) new MutationObserver(record).observe(overlay, { attributes: true, childList: true, characterData: true, subtree: true });
+      }, { capture: true });
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (this.id === 'screen' && !this.muted) {
+          return Promise.reject(new DOMException('unmuted autoplay blocked', 'NotAllowedError'));
+        }
+        if (this.id === 'screen' && this.muted && !window.__delayedOnce) {
+          window.__delayedOnce = true;
+          const self = this;
+          const args = arguments;
+          return new Promise((resolve, reject) => {
+            setTimeout(() => origPlay.apply(self, args).then(resolve, reject), 5300);
+          });
+        }
+        return origPlay.apply(this, arguments);
+      };
+    """
+    with cdp_case(ws_url, init_js) as (cdp, _target, session, diag):
         cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
         resumed = _wait_for_snapshot(
             cdp,
@@ -392,50 +390,38 @@ def _run_delayed_play_check(ws_url: str, url: str, status_state: dict, base_stat
             raise RuntimeError(f"[{label}] Slow-connect check did not run during delayed play: {resumed!r}")
         if resumed["sawResumePrompt"] or resumed["resumeNeeded"] or not resumed["btnHidden"]:
             raise RuntimeError(f"[{label}] False resume prompt shown while muted play() was still pending: {resumed!r}")
-        _check_diag_errors(diag, label)
-    finally:
-        try:
-            cdp.call("Target.closeTarget", {"targetId": target})
-        except Exception:
-            pass
-        cdp.close()
+        assert_no_browser_errors(diag, label)
 
 
 def _run_abort_error_no_prompt_check(ws_url: str, url: str, status_state: dict, base_status: dict) -> None:
     label = "abort_error_retries_without_resume_prompt"
     status_state.clear()
     status_state.update(copy.deepcopy(base_status))
-    cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-    target, session = open_cdp_target(cdp)
-    diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
-    try:
-        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": _LOOPBACK_OFFER_JS + """
-              localStorage.setItem('tailremote.display.autoplay-resume', JSON.stringify({ audio: false }));
-              document.addEventListener('DOMContentLoaded', () => {
-                const v = document.getElementById('screen');
-                if (v) v.autoplay = false;
-                const overlay = document.getElementById('connection');
-                const btn = document.getElementById('resumeVideo');
-                const record = () => {
-                  if ((overlay && overlay.classList.contains('resume-needed')) || (btn && !btn.hidden)) {
-                    window.__sawResumePrompt = true;
-                  }
-                };
-                if (overlay) new MutationObserver(record).observe(overlay, { attributes: true, subtree: true });
-              }, { capture: true });
-              const origPlay = HTMLMediaElement.prototype.play;
-              let abortCount = 0;
-              HTMLMediaElement.prototype.play = function () {
-                if (this.id === 'screen' && abortCount < 3) {
-                  abortCount++;
-                  return Promise.reject(new DOMException('play() interrupted by new load', 'AbortError'));
-                }
-                return origPlay.apply(this, arguments);
-              };
-            """,
-        }, session_id=session)
+    init_js = LOOPBACK_OFFER_JS + """
+      localStorage.setItem('tailremote.display.autoplay-resume', JSON.stringify({ audio: false }));
+      document.addEventListener('DOMContentLoaded', () => {
+        const v = document.getElementById('screen');
+        if (v) v.autoplay = false;
+        const overlay = document.getElementById('connection');
+        const btn = document.getElementById('resumeVideo');
+        const record = () => {
+          if ((overlay && overlay.classList.contains('resume-needed')) || (btn && !btn.hidden)) {
+            window.__sawResumePrompt = true;
+          }
+        };
+        if (overlay) new MutationObserver(record).observe(overlay, { attributes: true, subtree: true });
+      }, { capture: true });
+      const origPlay = HTMLMediaElement.prototype.play;
+      let abortCount = 0;
+      HTMLMediaElement.prototype.play = function () {
+        if (this.id === 'screen' && abortCount < 3) {
+          abortCount++;
+          return Promise.reject(new DOMException('play() interrupted by new load', 'AbortError'));
+        }
+        return origPlay.apply(this, arguments);
+      };
+    """
+    with cdp_case(ws_url, init_js) as (cdp, _target, session, diag):
         cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
         resumed = _wait_for_snapshot(
             cdp,
@@ -446,13 +432,7 @@ def _run_abort_error_no_prompt_check(ws_url: str, url: str, status_state: dict, 
         )
         if resumed["sawResumePrompt"] or resumed["resumeNeeded"] or not resumed["btnHidden"]:
             raise RuntimeError(f"[{label}] Resume prompt unexpectedly shown on AbortError: {resumed!r}")
-        _check_diag_errors(diag, label)
-    finally:
-        try:
-            cdp.call("Target.closeTarget", {"targetId": target})
-        except Exception:
-            pass
-        cdp.close()
+        assert_no_browser_errors(diag, label)
 
 
 def _run_display_switch_resume_check(ws_url: str, url: str, status_state: dict, base_status: dict) -> None:
@@ -467,39 +447,33 @@ def _run_display_switch_resume_check(ws_url: str, url: str, status_state: dict, 
     })
     status_state.clear()
     status_state.update(two_displays)
-    cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-    target, session = open_cdp_target(cdp)
-    diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
-    try:
-        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": _LOOPBACK_OFFER_JS + """
-              localStorage.removeItem('tailremote.display.autoplay-resume');
-              localStorage.removeItem('tailremote.display.autoplay-resume-2');
-              window.__offerCalls = 0;
-              window.__displaySwitchCalls = 0;
-              const prevFetch = window.fetch;
-              window.fetch = async (path, options) => {
-                if (path === '/api/offer') window.__offerCalls++;
-                if (path === '/api/sessions/autoplay-loopback/display') {
-                  window.__displaySwitchCalls++;
-                  return Response.json({ ok: true });
-                }
-                return prevFetch(path, options);
-              };
-              document.addEventListener('DOMContentLoaded', () => {
-                const v = document.getElementById('screen');
-                if (v) v.autoplay = false;
-              }, { capture: true });
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function () {
-                if (this.id === 'screen' && window.__displaySwitchCalls === 0) {
-                  return Promise.reject(new DOMException('play() blocked on display 1', 'NotAllowedError'));
-                }
-                return origPlay.apply(this, arguments);
-              };
-            """,
-        }, session_id=session)
+    init_js = LOOPBACK_OFFER_JS + """
+      localStorage.removeItem('tailremote.display.autoplay-resume');
+      localStorage.removeItem('tailremote.display.autoplay-resume-2');
+      window.__offerCalls = 0;
+      window.__displaySwitchCalls = 0;
+      const prevFetch = window.fetch;
+      window.fetch = async (path, options) => {
+        if (path === '/api/offer') window.__offerCalls++;
+        if (path === '/api/sessions/autoplay-loopback/display') {
+          window.__displaySwitchCalls++;
+          return Response.json({ ok: true });
+        }
+        return prevFetch(path, options);
+      };
+      document.addEventListener('DOMContentLoaded', () => {
+        const v = document.getElementById('screen');
+        if (v) v.autoplay = false;
+      }, { capture: true });
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (this.id === 'screen' && window.__displaySwitchCalls === 0) {
+          return Promise.reject(new DOMException('play() blocked on display 1', 'NotAllowedError'));
+        }
+        return origPlay.apply(this, arguments);
+      };
+    """
+    with cdp_case(ws_url, init_js) as (cdp, _target, session, diag):
         cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
         _wait_for_snapshot(
             cdp,
@@ -537,98 +511,61 @@ def _run_display_switch_resume_check(ws_url: str, url: str, status_state: dict, 
         counts = cdp.evaluate("({ offers: window.__offerCalls, switches: window.__displaySwitchCalls, path: location.pathname })", session)
         if counts != {"offers": 1, "switches": 1, "path": "/display/autoplay-resume-2"}:
             raise RuntimeError(f"[{label}] Expected live display switch on existing session: {counts!r}, {switched!r}")
-        _check_diag_errors(diag, label)
-    finally:
-        try:
-            cdp.call("Target.closeTarget", {"targetId": target})
-        except Exception:
-            pass
-        cdp.close()
+        assert_no_browser_errors(diag, label)
 
 
 def _run_status_probe_race_check(ws_url: str, url: str, status_state: dict, base_status: dict) -> None:
     label = "pending_status_probe_does_not_overwrite_resume"
     status_state.clear()
     status_state.update(copy.deepcopy(base_status))
-    cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-    target, session = open_cdp_target(cdp)
-    diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
-    try:
-        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": """
-              localStorage.removeItem('tailremote.display.autoplay-resume');
-              const fetchApi = window.fetch;
-              let tick = 0;
-              let statusCalls = 0;
-              window.__probeDone = false;
-              window.__playGestureCalls = 0;
-              window.fetch = async (path, options) => {
-                if (path === '/api/status') {
-                  statusCalls++;
-                  if (statusCalls >= 2 && !window.__probeTriggered) {
-                    window.__probeTriggered = true;
-                    const res = await fetchApi(path, options);
-                    window.__triggerBlockedNow?.();
-                    await new Promise((r) => setTimeout(r, 250));
-                    window.__probeDone = true;
-                    return res;
-                  }
-                  return fetchApi(path, options);
-                }
-                if (path !== '/api/offer') return fetchApi(path, options);
-                const host = new RTCPeerConnection();
-    window.__loopbackHostPc = host;
-                const canvas = document.createElement('canvas');
-                canvas.width = 640;
-                canvas.height = 360;
-                const ctx = canvas.getContext('2d');
-                const paint = () => {
-                  tick = (tick + 1) % 360;
-                  ctx.fillStyle = `hsl(${tick}, 70%, 45%)`;
-                  ctx.fillRect(0, 0, 640, 360);
-                };
-                paint();
-                const stream = canvas.captureStream(15);
-                const track = stream.getVideoTracks()[0];
-                setInterval(paint, 66);
-                await host.setRemoteDescription({ type: 'offer', sdp: JSON.parse(options.body).sdp });
-                const sender = host.addTrack(track, stream);
-                const gathered = new Promise((resolve) => {
-                  host.onicecandidate = (e) => { if (!e.candidate) resolve(); };
-                });
-                await host.setLocalDescription(await host.createAnswer());
-                await gathered;
-                await sender.replaceTrack(null);
-                window.__restoreTrack = () => sender.replaceTrack(track);
-                return Response.json({ sessionID: 'autoplay-probe-race', sdp: host.localDescription.sdp });
-              };
-              document.addEventListener('DOMContentLoaded', () => {
-                const v = document.getElementById('screen');
-                if (v) v.autoplay = false;
-              }, { capture: true });
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function () {
-                if (this.id === 'screen' && !this.muted && !navigator.userActivation?.isActive) {
-                  return Promise.reject(new DOMException('unmuted blocked', 'NotAllowedError'));
-                }
-                if (this.id === 'screen' && this.muted && !navigator.userActivation?.isActive && !window.__probeBlockedFired) {
-                  return new Promise((resolve, reject) => {
-                    window.__triggerBlockedNow = () => {
-                      window.__probeBlockedFired = true;
-                      window.__restoreTrack?.();
-                      reject(new DOMException('muted blocked during probe', 'NotAllowedError'));
-                    };
-                  });
-                }
-                if (this.id === 'screen' && navigator.userActivation?.isActive) {
-                  window.__playGestureCalls++;
-                  return origPlay.apply(this, arguments);
-                }
-                return Promise.reject(new DOMException('still blocked', 'NotAllowedError'));
-              };
-            """,
-        }, session_id=session)
+    init_js = LOOPBACK_JS + """
+      localStorage.removeItem('tailremote.display.autoplay-resume');
+      const fetchApi = window.fetch;
+      let statusCalls = 0;
+      window.__probeDone = false;
+      window.__playGestureCalls = 0;
+      window.fetch = async (path, options) => {
+        if (path === '/api/status') {
+          statusCalls++;
+          if (statusCalls >= 2 && !window.__probeTriggered) {
+            window.__probeTriggered = true;
+            const res = await fetchApi(path, options);
+            window.__triggerBlockedNow?.();
+            await new Promise((r) => setTimeout(r, 250));
+            window.__probeDone = true;
+            return res;
+          }
+          return fetchApi(path, options);
+        }
+        if (path === '/api/offer') return window.__answerLoopback(options, 'autoplay-probe-race', {paused: true});
+        return fetchApi(path, options);
+      };
+      document.addEventListener('DOMContentLoaded', () => {
+        const v = document.getElementById('screen');
+        if (v) v.autoplay = false;
+      }, { capture: true });
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (this.id === 'screen' && !this.muted && !navigator.userActivation?.isActive) {
+          return Promise.reject(new DOMException('unmuted blocked', 'NotAllowedError'));
+        }
+        if (this.id === 'screen' && this.muted && !navigator.userActivation?.isActive && !window.__probeBlockedFired) {
+          return new Promise((resolve, reject) => {
+            window.__triggerBlockedNow = () => {
+              window.__probeBlockedFired = true;
+              window.__restoreTrack?.();
+              reject(new DOMException('muted blocked during probe', 'NotAllowedError'));
+            };
+          });
+        }
+        if (this.id === 'screen' && navigator.userActivation?.isActive) {
+          window.__playGestureCalls++;
+          return origPlay.apply(this, arguments);
+        }
+        return Promise.reject(new DOMException('still blocked', 'NotAllowedError'));
+      };
+    """
+    with cdp_case(ws_url, init_js) as (cdp, _target, session, diag):
         cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
@@ -675,55 +612,43 @@ def _run_status_probe_race_check(ws_url: str, url: str, status_state: dict, base
             lambda s: s["overlayHidden"] and not s["resumeNeeded"] and s["btnHidden"] and not s["paused"] and s["readyState"] >= 2,
             label + "_resumed",
         )
-        _check_diag_errors(diag, label)
-    finally:
-        try:
-            cdp.call("Target.closeTarget", {"targetId": target})
-        except Exception:
-            pass
-        cdp.close()
+        assert_no_browser_errors(diag, label)
 
 
 def _run_transient_disconnect_resume_check(ws_url: str, url: str, status_state: dict, base_status: dict) -> None:
     label = "transient_disconnect_restores_resume_prompt"
     status_state.clear()
     status_state.update(copy.deepcopy(base_status))
-    cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
-    target, session = open_cdp_target(cdp)
-    diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
-    try:
-        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
-            "source": _LOOPBACK_OFFER_JS + """
-              localStorage.removeItem('tailremote.display.autoplay-resume');
-              window.__offerCalls = 0;
-              window.__playGestureCalls = 0;
-              const prevFetch = window.fetch;
-              window.fetch = async (path, options) => {
-                if (path === '/api/offer') window.__offerCalls++;
-                return prevFetch(path, options);
-              };
-              const OrigPC = window.RTCPeerConnection;
-              window.RTCPeerConnection = function (...args) {
-                const pc = new OrigPC(...args);
-                if (!window.__viewerPc) window.__viewerPc = pc;
-                return pc;
-              };
-              window.RTCPeerConnection.prototype = OrigPC.prototype;
-              document.addEventListener('DOMContentLoaded', () => {
-                const v = document.getElementById('screen');
-                if (v) v.autoplay = false;
-              }, { capture: true });
-              const origPlay = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function () {
-                if (this.id === 'screen' && !navigator.userActivation?.isActive) {
-                  return Promise.reject(new DOMException('play() blocked without user gesture', 'NotAllowedError'));
-                }
-                if (this.id === 'screen') window.__playGestureCalls++;
-                return origPlay.apply(this, arguments);
-              };
-            """,
-        }, session_id=session)
+    init_js = LOOPBACK_OFFER_JS + """
+      localStorage.removeItem('tailremote.display.autoplay-resume');
+      window.__offerCalls = 0;
+      window.__playGestureCalls = 0;
+      const prevFetch = window.fetch;
+      window.fetch = async (path, options) => {
+        if (path === '/api/offer') window.__offerCalls++;
+        return prevFetch(path, options);
+      };
+      const OrigPC = window.RTCPeerConnection;
+      window.RTCPeerConnection = function (...args) {
+        const pc = new OrigPC(...args);
+        if (!window.__viewerPc) window.__viewerPc = pc;
+        return pc;
+      };
+      window.RTCPeerConnection.prototype = OrigPC.prototype;
+      document.addEventListener('DOMContentLoaded', () => {
+        const v = document.getElementById('screen');
+        if (v) v.autoplay = false;
+      }, { capture: true });
+      const origPlay = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (this.id === 'screen' && !navigator.userActivation?.isActive) {
+          return Promise.reject(new DOMException('play() blocked without user gesture', 'NotAllowedError'));
+        }
+        if (this.id === 'screen') window.__playGestureCalls++;
+        return origPlay.apply(this, arguments);
+      };
+    """
+    with cdp_case(ws_url, init_js) as (cdp, _target, session, diag):
         cdp.call("Page.navigate", {"url": url + "display/autoplay-resume"}, session_id=session)
         _wait_for_snapshot(
             cdp,
@@ -777,10 +702,4 @@ def _run_transient_disconnect_resume_check(ws_url: str, url: str, status_state: 
             lambda s: s["overlayHidden"] and not s["resumeNeeded"] and s["btnHidden"] and not s["paused"] and s["readyState"] >= 2,
             label + "_resumed",
         )
-        _check_diag_errors(diag, label)
-    finally:
-        try:
-            cdp.call("Target.closeTarget", {"targetId": target})
-        except Exception:
-            pass
-        cdp.close()
+        assert_no_browser_errors(diag, label)

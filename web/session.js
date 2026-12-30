@@ -663,15 +663,27 @@ export function initSession({
   }
 
   const unlockAutoplayAudio = () => {
-    current?.tryAutoUnmute?.();
-    if (current?.pc?.connectionState === 'connected' && video.paused && video.srcObject && !current.isPlaybackBlocked?.()) {
+    if (!video.paused) return current?.tryAutoUnmute?.();
+    if (current?.pc?.connectionState === 'connected' && video.srcObject && !current.isPlaybackBlocked?.()) {
       clearTimeout(pauseResumeTimer);
       pauseResumeAttempts = 0;
       current.resumeVideo?.(true);
     }
   };
-  stage.addEventListener('pointerdown', unlockAutoplayAudio, { capture: true, passive: true });
-  window.addEventListener('keydown', unlockAutoplayAudio, { capture: true, passive: true });
+  const capture = { capture: true, passive: true };
+  let unlockPointer = null;
+  window.addEventListener('pointerdown', (e) => { if (!e.isPrimary) unlockPointer = null; }, capture);
+  window.addEventListener('pointercancel', () => { unlockPointer = null; }, capture);
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return unlockAutoplayAudio();
+    unlockPointer = e.isPrimary ? e.pointerId : null;
+  }, capture);
+  stage.addEventListener('pointerup', (e) => {
+    if (e.pointerType !== 'touch' || !e.isPrimary || e.pointerId !== unlockPointer) return;
+    unlockPointer = null;
+    unlockAutoplayAudio();
+  }, capture);
+  window.addEventListener('keydown', unlockAutoplayAudio, capture);
   video.addEventListener('pause', () => {
     const session = current;
     session?.onPresentationPause?.();
@@ -679,6 +691,7 @@ export function initSession({
     if (!session || session.pc?.connectionState !== 'connected' || document.visibilityState !== 'visible' || !video.srcObject || ov()?.hostUpdating || suppressAutoReconnect || pauseResumeAttempts >= 2) return;
     pauseResumeTimer = setTimeout(() => {
       if (current !== session || session.pc?.connectionState !== 'connected' || document.visibilityState !== 'visible' || !video.paused || !video.srcObject || ov()?.hostUpdating || suppressAutoReconnect) return;
+      if (session.isPlayInFlight?.()) return;
       pauseResumeAttempts++;
       session.resumeVideo?.();
     }, 250);

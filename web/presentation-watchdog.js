@@ -223,6 +223,10 @@ export function createVideoPlaybackController({
           autoplayBlocked = true;
           video.muted = true;
           refreshSound();
+          if (video.srcObject !== stream || !video.paused) {
+            playInFlight = false;
+            return;
+          }
           video.play().then(
             () => { if (seq === playSeq) playInFlight = false; },
             (mutedErr) => {
@@ -249,17 +253,8 @@ export function createVideoPlaybackController({
   };
 
   const tryAutoUnmute = () => {
-    if (!autoplayBlocked || !isActive() || !wantsAudio() || !video.muted || !video.srcObject) return;
-    autoplayBlocked = false;
-    video.muted = false;
-    refreshSound();
-    video.play().catch(() => {
-      if (isActive()) {
-        autoplayBlocked = true;
-        video.muted = true;
-        refreshSound();
-      }
-    });
+    if (!autoplayBlocked || playInFlight || !wantsAudio() || !video.muted) return;
+    play(true);
   };
 
   return {

@@ -72,10 +72,46 @@ static void test_parse_monitors_focused(void) {
     assert(m[1].focused == true);
 }
 
+/* Hyprland reports the raw panel mode (1920x1080) plus a wl_output transform.
+   Rotated outputs (90/270, including flipped variants) occupy the swapped
+   effective pixel size; privacy headless outputs must inherit that portrait
+   orientation rather than the raw landscape mode. */
+static void test_parse_monitors_transform(void) {
+    const char *json =
+        "[{\"name\":\"DP-3\",\"width\":1920,\"height\":1080,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"transform\":1},"
+         "{\"name\":\"DP-4\",\"width\":1920,\"height\":1200,\"refreshRate\":75.0,"
+         "\"scale\":1.0,\"transform\":0},"
+         "{\"name\":\"DP-5\",\"width\":2560,\"height\":1440,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"transform\":3},"
+         "{\"name\":\"DP-6\",\"width\":1920,\"height\":1080,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"transform\":5},"
+         "{\"name\":\"DP-7\",\"width\":1920,\"height\":1080,\"refreshRate\":60.0,"
+         "\"scale\":1.0,\"transform\":2}]";
+    tr_hypr_mon_t m[8];
+    int n = tr_hypr_parse_monitors(json, strlen(json), m, 8);
+    assert(n == 5);
+
+    /* 90 degrees: effective portrait pixels and matching mode string. */
+    assert(strcmp(m[0].name, "DP-3") == 0);
+    assert(m[0].width == 1080 && m[0].height == 1920);
+    assert(strcmp(m[0].mode, "1080x1920@60") == 0);
+
+    /* Normal orientation keeps the raw mode. */
+    assert(m[1].width == 1920 && m[1].height == 1200);
+    assert(strcmp(m[1].mode, "1920x1200@75") == 0);
+
+    /* 270 and flipped 90 also swap; 180 keeps the dimensions. */
+    assert(m[2].width == 1440 && m[2].height == 2560);
+    assert(m[3].width == 1080 && m[3].height == 1920);
+    assert(m[4].width == 1920 && m[4].height == 1080);
+}
+
 int main(void) {
     test_parse_workspaces();
     test_parse_monitors();
     test_parse_monitors_focused();
+    test_parse_monitors_transform();
     puts("ok");
     return 0;
 }

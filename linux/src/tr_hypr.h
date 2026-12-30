@@ -27,14 +27,25 @@ int tr_hypr_parse_workspaces(const char *json, size_t len, tr_hypr_ws_t *out, in
 /* Run `hyprctl -j workspaces` and parse it. Returns entries filled or -1. */
 int tr_hypr_list_workspaces(tr_hypr_ws_t *out, int cap);
 
+/* Effective orientation pixel size for a Hyprland monitor. Hyprland reports
+   the raw panel mode plus wl_output transform; 90/270-degree transforms
+   (including their flipped variants, i.e. odd transform values) swap the
+   width and height. */
+static inline void tr_hypr_effective_size(int raw_w, int raw_h, int transform,
+                                          int *out_w, int *out_h) {
+    bool rotated = (transform & 1) != 0;
+    if (out_w) *out_w = rotated ? raw_h : raw_w;
+    if (out_h) *out_h = rotated ? raw_w : raw_h;
+}
+
 typedef struct {
     char name[64];
     bool headless;
-    int  width;
-    int  height;
+    int  width;     /* effective pixel width, after applying `transform` */
+    int  height;    /* effective pixel height, after applying `transform` */
     int  scale_num;
     int  scale_den; /* scale = scale_num / scale_den */
-    char mode[32];  /* "<width>x<height>@<refresh>" */
+    char mode[32];  /* "<width>x<height>@<refresh>" in effective orientation */
     int  active_ws; /* id of the workspace the monitor is showing, 0 if unknown */
     bool focused;   /* true when hyprctl reports this monitor focused */
 } tr_hypr_mon_t;

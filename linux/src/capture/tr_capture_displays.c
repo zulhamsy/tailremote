@@ -57,8 +57,13 @@ static int list_displays_hypr(tr_display_t *out, int max_out) {
         memset(&disp, 0, sizeof(disp));
         disp.x = (int32_t)tr_jv_i64(tr_jv_get(m, "x"), 0);
         disp.y = (int32_t)tr_jv_i64(tr_jv_get(m, "y"), 0);
-        disp.width = (int32_t)tr_jv_i64(tr_jv_get(m, "width"), 0);
-        disp.height = (int32_t)tr_jv_i64(tr_jv_get(m, "height"), 0);
+        int32_t raw_w = (int32_t)tr_jv_i64(tr_jv_get(m, "width"), 0);
+        int32_t raw_h = (int32_t)tr_jv_i64(tr_jv_get(m, "height"), 0);
+        int transform = (int)tr_jv_i64(tr_jv_get(m, "transform"), 0);
+        int eff_w = 0, eff_h = 0;
+        tr_hypr_effective_size(raw_w, raw_h, transform, &eff_w, &eff_h);
+        disp.width = eff_w;
+        disp.height = eff_h;
         disp.refresh_hz = (int32_t)lround(tr_jv_num(tr_jv_get(m, "refreshRate"), 0.0));
         disp.scale = (float)tr_jv_num(tr_jv_get(m, "scale"), 1.0);
         disp.primary = tr_jv_bool(tr_jv_get(m, "focused"), false);

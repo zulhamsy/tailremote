@@ -118,8 +118,10 @@ int tr_hypr_parse_monitors(const char *json, size_t len, tr_hypr_mon_t *out, int
         memset(&e, 0, sizeof(e));
         snprintf(e.name, sizeof(e.name), "%s", tr_jv_str(tr_jv_get(m, "name"), ""));
         e.headless = monitor_name_is_headless(e.name);
-        e.width = (int)tr_jv_i64(tr_jv_get(m, "width"), 0);
-        e.height = (int)tr_jv_i64(tr_jv_get(m, "height"), 0);
+        int raw_w = (int)tr_jv_i64(tr_jv_get(m, "width"), 0);
+        int raw_h = (int)tr_jv_i64(tr_jv_get(m, "height"), 0);
+        int transform = (int)tr_jv_i64(tr_jv_get(m, "transform"), 0);
+        tr_hypr_effective_size(raw_w, raw_h, transform, &e.width, &e.height);
         const tr_jv_t *aw = tr_jv_get(m, "activeWorkspace");
         if (tr_jv_is_obj(aw)) e.active_ws = (int)tr_jv_i64(tr_jv_get(aw, "id"), 0);
         e.focused = tr_jv_bool(tr_jv_get(m, "focused"), false);

@@ -167,9 +167,12 @@ and is never grabbed, so the remote side always has a way back in.
   image is the compositor's lock screen for a same-seat `ext-session-lock`
   session, not the hidden desktop behind it — the desktop only becomes visible
   once the remote user types the password and unlocks.
-- **Privacy does not activate for a session that begins while the host is
-  locked.** Connecting to a locked host unlocks at the lock screen rather than
-  hiding it, so `privacyHidePhysical` stays inactive for that session.
+- **Privacy is deferred for a session that begins while the host is locked.**
+  Connecting to a locked host streams the physical output carrying the lock
+  screen so the remote can type the password; once the host unlocks,
+  `privacyHidePhysical` activates mid-session (moves the workspaces onto the
+  headless output, covers the physical displays, and switches the live session's
+  capture to the headless output).
 
 ### Blocking physical input (`tailremote-guard`)
 

@@ -484,6 +484,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tr_host_teardown_session_resources(displaced[i]);
     }
     if (displaced_count > 0) tr_host_privacy_maybe_release(host);
+    /* If privacy activated between this offer's snapshot and publish, the new
+       session was built on the physical display; move it onto the headless
+       output right away instead of waiting for the next reap tick. */
+    if (published) tr_host_privacy_reconcile_sessions(host);
     if (need_wake) tr_host_wake_reaper(host);
 
     if (!published) {

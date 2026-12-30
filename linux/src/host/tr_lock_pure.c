@@ -68,6 +68,13 @@ bool tr_lock_needs_snapshot(const tr_lock_state_t *st, tr_lock_mode_t mode,
     return st && mode == TR_LOCK_RESTORE && !st->was_any && any_connected;
 }
 
+tr_privacy_defer_action_t tr_lock_privacy_defer_action(bool deferred, bool session_active,
+                                                       bool locked_now) {
+    if (!deferred) return TR_PRIVACY_DEFER_NONE;
+    if (!session_active) return TR_PRIVACY_DEFER_CLEAR;
+    return locked_now ? TR_PRIVACY_DEFER_WAIT : TR_PRIVACY_DEFER_ACTIVATE;
+}
+
 bool tr_lock_group_active(bool armed, bool connected, bool present) {
     /* Unarmed: only an actually-connected session counts, so a published but
        never-established (or in-flight offer) cannot arm the group. Armed: any

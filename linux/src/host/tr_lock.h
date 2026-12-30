@@ -64,6 +64,21 @@ typedef enum { TR_LOCK_ACT_NONE = 0, TR_LOCK_ACT_FIRE } tr_lock_action_t;
 bool tr_lock_needs_snapshot(const tr_lock_state_t *st, tr_lock_mode_t mode,
                             bool any_connected);
 
+/* Deferred privacy activation. When a remote session connects while the host is
+   locked, privacy cannot activate yet (the lock screen must stay streamable), so
+   the host records a deferral. Once the host unlocks with a session still live,
+   privacy activates mid-session. */
+typedef enum {
+    TR_PRIVACY_DEFER_NONE = 0,     /* nothing deferred */
+    TR_PRIVACY_DEFER_CLEAR,        /* deferred but no session remains: drop it */
+    TR_PRIVACY_DEFER_WAIT,         /* deferred, session live, still locked */
+    TR_PRIVACY_DEFER_ACTIVATE,     /* deferred, session live, now unlocked */
+} tr_privacy_defer_action_t;
+
+/* Pure. Decide what the reaper does with a pending privacy deferral this tick. */
+tr_privacy_defer_action_t tr_lock_privacy_defer_action(bool deferred, bool session_active,
+                                                       bool locked_now);
+
 /* Pure. Advance the state machine one tick and return the required action.
    locked_now is the caller's current lock state, consulted only when arming a
    group. */

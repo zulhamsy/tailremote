@@ -137,6 +137,14 @@ struct tr_host {
        the host was locked, so the notice logs once rather than per offer.
        Protected by privacy_mu. */
     bool privacy_lock_skip_logged;
+    /* Set when privacy activation was deferred because the host was locked;
+       the reaper retries activation once the host unlocks while a session is
+       still live, then moves the session onto the privacy headless output.
+       Protected by privacy_mu. */
+    bool privacy_deferred;
+    /* Earliest monotonic-ms retry after a failed deferred activation attempt.
+       Protected by privacy_mu. */
+    uint64_t privacy_deferred_retry_ms;
     bool stopping;
     uint64_t direct_auth_gen;
     int pending_offers;
@@ -170,6 +178,15 @@ void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
 void tr_host_sync_sleep_inhibit(tr_host_t *host);
 void tr_host_privacy_maybe_activate(tr_host_t *host);
 void tr_host_privacy_maybe_release(tr_host_t *host);
+/* Whether a lock-deferred privacy activation is waiting for the host to
+   unlock (for the reaper's short-tick decision). */
+bool tr_host_privacy_deferred_pending(tr_host_t *host);
+/* Reaper-thread only: when a deferred privacy activation is pending, sample the
+   lock state and activate privacy once the host is unlocked with a live session. */
+void tr_host_privacy_deferred_tick(tr_host_t *host);
+/* Move any session still capturing a different output onto the active privacy
+   headless (privacy is authoritative). No-op while privacy is inactive. */
+void tr_host_privacy_reconcile_sessions(tr_host_t *host);
 /* Rebuild the privacy cover message from live host/session state and push it to
    the surface (set_message copies + wakes the render loop; it is the only thing
    that touches Wayland). Safe to call from any host thread and while inactive. */
@@ -233,6 +250,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 /* tr_host_sessions.c */
 bool tr_host_parse_valid_fps(const tr_jv_t *v, int *out);
 bool tr_host_parse_bitrate_limit(const tr_jv_t *obj, uint32_t *out);
+/* Stop s's capture and restart it on disp_id, updating s->display_id and the
+   input target and forcing a keyframe. Caller holds host->mu. Returns 0 on
+   success. */
+int tr_host_switch_session_display_locked(tr_session_t *s, const char *disp_id);
 void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
                                   const tailhttp_req_t *req, bool is_direct_req);
 void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,

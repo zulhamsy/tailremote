@@ -260,10 +260,124 @@ static void host_privacy_marker_write(bool on) {
     }
 }
 
-/* Hide the physical display behind a headless output when the opt-in setting is
-   on and privacy is not already active. Never refuses the connection: on
-   failure the controller has already rolled back, and we surface the warning to
-   the client through last_session_error (rollback + continue + warn). */
+static void host_privacy_switch_sessions_locked(tr_host_t *host);
+
+/* Perform the privacy activation with privacy_mu held and the opt-in setting
+   already known to be enabled. Writes the crash marker first, rolls back on
+   failure and surfaces the warning through last_session_error. On success
+   clears the deferral and repoints any live session onto the new headless
+   output. Returns true when privacy is active afterwards; on failure the
+   caller decides whether a pending deferral should remain for retry. */
+static bool host_privacy_activate_now_locked(tr_host_t *host) {
+    if (!host) return false;
+    if (tr_privacy_is_active(&host->privacy)) {
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        return true;
+    }
+
+    /* Write the crash marker BEFORE mutating anything. If the host dies part
+       way through activation (after moving a workspace, before it could be
+       recorded), the next start must still run recovery rather than leave
+       the desktop stranded on the headless output. */
+    host_privacy_marker_write(true);
+    /* Set the message BEFORE activation draws, so the first painted frame
+       already carries the session text. Uses the live session set (usually
+       still empty here; the session-add hook refreshes again once the
+       session is published). */
+    tr_host_privacy_refresh_message(host);
+    char warn[192] = {0};
+    if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
+        /* Activation rolled back cleanly, so there is nothing to recover. */
+        host_privacy_marker_write(false);
+        pthread_mutex_lock(&host->mu);
+        snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
+                 warn[0] ? warn : "privacy activation failed");
+        pthread_mutex_unlock(&host->mu);
+        return false;
+    }
+
+    /* Activation succeeded, but the controller still fills `warn` when the
+       physical-input grab is degraded (1) or unavailable (-1): warn-and-
+       continue, so surface it rather than leave the block silently incomplete.
+       A clean activation clears any stale warning. (Lock order is
+       privacy_mu -> host->mu, as above.) */
+    pthread_mutex_lock(&host->mu);
+    if (warn[0]) {
+        snprintf(host->last_session_error, sizeof(host->last_session_error), "%s", warn);
+    } else {
+        host->last_session_error[0] = '\0';
+    }
+    pthread_mutex_unlock(&host->mu);
+    if (warn[0]) {
+        fprintf(stderr, "tailremote: privacy: %s\n", warn);
+    }
+    host->privacy_deferred = false;
+    host->privacy_deferred_retry_ms = 0;
+    host_privacy_switch_sessions_locked(host);
+    return true;
+}
+
+/* Called from the offer path after sampling the lock state outside privacy_mu
+   (tr_lock_is_locked spawns subprocesses, so it must never run under the
+   mutex). While locked activation is deferred: the lock surface must stay
+   streamable, so the stream keeps the physical output until the reaper sees
+   the host unlock and calls this again. Never refuses the connection: on
+   failure the controller has already rolled back, and we surface the warning
+   to the client through last_session_error (rollback + continue + warn). */
+static void host_privacy_activate_with_lock_state(tr_host_t *host, bool locked) {
+    if (!host) return;
+    if (!tr_settings_load_privacy_hide_physical()) {
+        pthread_mutex_lock(&host->privacy_mu);
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+
+    bool wake_reaper = false;
+    /* Serialise against maybe_release on the reaper thread and against a second
+       concurrent offer; the controller has no internal locking. */
+    pthread_mutex_lock(&host->privacy_mu);
+    if (tr_privacy_is_active(&host->privacy)) {
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+
+    /* A headless output created after the compositor locked may not get a lock
+       surface, so activating privacy while locked would hide the very lock
+       screen the remote needs to type into. Keep the physical stream and defer
+       activation; the reaper retries once the host unlocks. */
+    if (locked) {
+        if (!host->privacy_deferred) {
+            host->privacy_deferred = true;
+            host->privacy_deferred_retry_ms = 0;
+            wake_reaper = true;
+        }
+        if (!host->privacy_lock_skip_logged) {
+            host->privacy_lock_skip_logged = true;
+            fprintf(stderr, "tailremote: privacy: host is locked; "
+                            "deferring activation until the host unlocks\n");
+        }
+        pthread_mutex_unlock(&host->privacy_mu);
+        if (wake_reaper) tr_host_wake_reaper(host);
+        return;
+    }
+
+    /* Host unlocked: attempt activation. A deferral that was already pending
+       (e.g. a new offer after unlock) stays for the reaper's retry on failure;
+       an ordinary failed offer-time activation falls back to the physical
+       stream without leaving a retry loop behind. */
+    bool was_deferred = host->privacy_deferred;
+    host->privacy_deferred_retry_ms = 0;
+    if (!host_privacy_activate_now_locked(host) && was_deferred) {
+        host->privacy_deferred_retry_ms = tr_host_now_ms() + 5000ULL;
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+}
+
 void tr_host_privacy_maybe_activate(tr_host_t *host) {
     if (!host) return;
     if (!tr_settings_load_privacy_hide_physical()) return;
@@ -271,62 +385,137 @@ void tr_host_privacy_maybe_activate(tr_host_t *host) {
     /* Sample the lock state BEFORE taking privacy_mu: tr_lock_is_locked() spawns
        loginctl/omarchy (up to ~3 s), which must not be held across the mutex. */
     bool locked = tr_lock_is_locked();
+    host_privacy_activate_with_lock_state(host, locked);
+}
 
-    /* Serialise against maybe_release on the reaper thread and against a second
-       concurrent offer; the controller has no internal locking. */
-    pthread_mutex_lock(&host->privacy_mu);
-    if (!tr_privacy_is_active(&host->privacy)) {
-        /* A headless output created after the compositor locked may not get a
-           lock surface, so activating privacy while locked would hide the very
-           lock screen the remote needs to type into. Skip privacy for this
-           session group (documented); it applies normally next time. */
-        if (locked) {
-            if (!host->privacy_lock_skip_logged) {
-                host->privacy_lock_skip_logged = true;
-                fprintf(stderr, "tailremote: privacy: host is locked; "
-                                "skipping activation for this session group\n");
-            }
-            pthread_mutex_unlock(&host->privacy_mu);
-            return;
-        }
+static bool host_privacy_session_needs_switch(tr_session_t *s, const char *headless) {
+    if (strcmp(s->display_id, headless) != 0) return true;
+    pthread_mutex_lock(&s->media_mu);
+    bool missing_capture = (s->cap == NULL);
+    pthread_mutex_unlock(&s->media_mu);
+    return missing_capture;
+}
 
-        /* Write the crash marker BEFORE mutating anything. If the host dies part
-           way through activation (after moving a workspace, before it could be
-           recorded), the next start must still run recovery rather than leave
-           the desktop stranded on the headless output. */
-        host_privacy_marker_write(true);
-        /* Set the message BEFORE activation draws, so the first painted frame
-           already carries the session text. Uses the live session set (usually
-           still empty here; the session-add hook refreshes again once the
-           session is published). */
-        tr_host_privacy_refresh_message(host);
-        char warn[192] = {0};
-        if (tr_privacy_activate_default(&host->privacy, warn, sizeof(warn)) != 0) {
-            /* Activation rolled back cleanly, so there is nothing to recover. */
-            host_privacy_marker_write(false);
-            pthread_mutex_lock(&host->mu);
-            snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
-                     warn[0] ? warn : "privacy activation failed");
-            pthread_mutex_unlock(&host->mu);
-        } else {
-            /* Activation succeeded, but the controller still fills `warn` when
-               the physical-input grab is degraded (1) or unavailable (-1):
-               warn-and-continue, so surface it rather than leave the block
-               silently incomplete. A clean activation clears any stale warning.
-               (Lock order is privacy_mu -> host->mu, as above.) */
-            pthread_mutex_lock(&host->mu);
-            if (warn[0]) {
-                snprintf(host->last_session_error, sizeof(host->last_session_error), "%s",
-                         warn);
-            } else {
-                host->last_session_error[0] = '\0';
-            }
-            pthread_mutex_unlock(&host->mu);
-            if (warn[0]) {
-                fprintf(stderr, "tailremote: privacy: %s\n", warn);
-            }
+/* Move every live session that is not capturing (or lacks a capture on) the
+   active privacy headless output. Caller holds privacy_mu (lock order
+   privacy_mu -> host->mu). */
+static void host_privacy_switch_sessions_locked(tr_host_t *host) {
+    if (!host || !tr_privacy_is_active(&host->privacy)) return;
+    const char *headless = host->privacy.headless;
+    if (!headless[0]) return;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (!s || !host_privacy_session_needs_switch(s, headless)) continue;
+        if (tr_host_switch_session_display_locked(s, headless) != 0) {
+            fprintf(stderr, "tailremote: privacy: could not move session to %s\n", headless);
         }
     }
+    pthread_mutex_unlock(&host->mu);
+}
+
+bool tr_host_privacy_deferred_pending(tr_host_t *host) {
+    if (!host) return false;
+    pthread_mutex_lock(&host->privacy_mu);
+    bool pending = host->privacy_deferred;
+    pthread_mutex_unlock(&host->privacy_mu);
+    return pending;
+}
+
+/* Reaper-thread only. A session that connected while the host was locked
+   deferred privacy activation; once the host unlocks with a session still live,
+   activate privacy mid-session and move the session(s) onto the privacy
+   headless output (otherwise they stay on the physical output, with the
+   compositor cursor baked into the stream and compositor overlays bound to the
+   physical screen). */
+void tr_host_privacy_deferred_tick(tr_host_t *host) {
+    if (!host) return;
+    pthread_mutex_lock(&host->privacy_mu);
+    bool deferred = host->privacy_deferred;
+    uint64_t retry_ms = host->privacy_deferred_retry_ms;
+    pthread_mutex_unlock(&host->privacy_mu);
+    if (!deferred) return;
+    if (!tr_settings_load_privacy_hide_physical()) {
+        pthread_mutex_lock(&host->privacy_mu);
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    if (retry_ms > tr_host_now_ms()) return;
+
+    pthread_mutex_lock(&host->mu);
+    bool live = host_has_active_sessions_locked(host);
+    bool stopping = host->stopping;
+    pthread_mutex_unlock(&host->mu);
+    if (stopping) return;
+
+    bool locked = live ? tr_lock_is_locked() : false;
+    tr_privacy_defer_action_t action =
+        tr_lock_privacy_defer_action(deferred, live, locked);
+    if (action == TR_PRIVACY_DEFER_CLEAR) {
+        /* Re-check under the locks so a session that appeared during the probe
+           (or a newer deferral) is never cleared from under it. */
+        pthread_mutex_lock(&host->privacy_mu);
+        pthread_mutex_lock(&host->mu);
+        bool still_live = host_has_active_sessions_locked(host);
+        pthread_mutex_unlock(&host->mu);
+        if (!still_live) {
+            host->privacy_deferred = false;
+            host->privacy_deferred_retry_ms = 0;
+        }
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    if (action != TR_PRIVACY_DEFER_ACTIVATE) return;
+
+    /* Unlocked with a live session. The lock probe above spawns subprocesses
+       with the mutexes released; re-validate the deferral and session under
+       privacy_mu -> host->mu before mutating anything. */
+    bool enabled = tr_settings_load_privacy_hide_physical();
+    pthread_mutex_lock(&host->privacy_mu);
+    if (!enabled) {
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    if (!host->privacy_deferred) {
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    pthread_mutex_lock(&host->mu);
+    bool still_live = host_has_active_sessions_locked(host);
+    bool still_stopping = host->stopping;
+    pthread_mutex_unlock(&host->mu);
+    if (!still_live || still_stopping) {
+        if (!still_live) {
+            host->privacy_deferred = false;
+            host->privacy_deferred_retry_ms = 0;
+        }
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    if (tr_privacy_is_active(&host->privacy)) {
+        host->privacy_deferred = false;
+        host->privacy_deferred_retry_ms = 0;
+        pthread_mutex_unlock(&host->privacy_mu);
+        return;
+    }
+    if (!host_privacy_activate_now_locked(host)) {
+        /* Keep the deferral and retry after a cooldown while the session is
+           still live. */
+        host->privacy_deferred_retry_ms = tr_host_now_ms() + 5000ULL;
+        fprintf(stderr, "tailremote: privacy: deferred activation failed; "
+                        "will retry while the session is live\n");
+    }
+    pthread_mutex_unlock(&host->privacy_mu);
+}
+
+void tr_host_privacy_reconcile_sessions(tr_host_t *host) {
+    if (!host) return;
+    pthread_mutex_lock(&host->privacy_mu);
+    host_privacy_switch_sessions_locked(host);
     pthread_mutex_unlock(&host->privacy_mu);
 }
 
@@ -432,6 +621,14 @@ void tr_host_privacy_maybe_release(tr_host_t *host) {
             if (tr_privacy_deactivate(&host->privacy) == 0) {
                 host_privacy_marker_write(false);
             }
+        }
+    } else if (host->privacy_deferred) {
+        pthread_mutex_lock(&host->mu);
+        bool busy = host_has_active_sessions_locked(host);
+        pthread_mutex_unlock(&host->mu);
+        if (!busy) {
+            host->privacy_deferred = false;
+            host->privacy_deferred_retry_ms = 0;
         }
     }
     pthread_mutex_unlock(&host->privacy_mu);
@@ -707,6 +904,9 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_lock(&host->mu);
         bool idle_pending = tr_vdisp_idle_pending(&host->vdisp);
         pthread_mutex_unlock(&host->mu);
+        /* A lock-deferred privacy activation polls the lock state on the short
+           tick so it activates promptly once the remote user unlocks. */
+        bool privacy_retry = tr_host_privacy_deferred_pending(host);
         pthread_mutex_lock(&host->reaper_mu);
         if (host->reaper_stop) break;
 
@@ -714,7 +914,7 @@ static void *reaper_thread_main(void *arg) {
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t cur_ms = tr_host_now_ms();
         bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
-        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
+        ts.tv_sec += (idle_pending || update_soon || privacy_retry) ? 1 : (ts_needs_recovery ? 4 : 5);
         pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
         if (host->reaper_stop) break;
         pthread_mutex_unlock(&host->reaper_mu);
@@ -723,6 +923,8 @@ static void *reaper_thread_main(void *arg) {
         /* Runs only on this reap path (which already released privacy), never
            from tr_host_stop, so restart/upgrade never locks the machine. */
         tr_host_lock_tick(host);
+        tr_host_privacy_deferred_tick(host);
+        tr_host_privacy_reconcile_sessions(host);
         cleanup_idle_virtual_display(host);
         uint64_t now = tr_host_now_ms();
         bool periodic_check = (now >= last_ts_check_ms && (now - last_ts_check_ms) >= 30000ULL);

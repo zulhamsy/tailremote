@@ -88,6 +88,39 @@ static tr_session_t *find_session_locked(tr_host_t *host, const char *sid, const
     return NULL;
 }
 
+int tr_host_switch_session_display_locked(tr_session_t *s, const char *disp_id) {
+    if (!s || !disp_id || !disp_id[0]) return -1;
+    pthread_mutex_lock(&s->media_mu);
+    tr_capture_t *old_cap = s->cap;
+    s->cap = NULL;
+    pthread_mutex_unlock(&s->media_mu);
+    if (s->input) {
+        tr_input_set_portal_session(s->input, NULL);
+    }
+    if (old_cap) {
+        tr_capture_stop(old_cap);
+        tr_capture_destroy(old_cap);
+    }
+    snprintf(s->display_id, sizeof(s->display_id), "%s", disp_id);
+    if (s->input) {
+        tr_input_set_output(s->input, s->display_id);
+    }
+    tr_capture_t *new_cap = tr_host_create_capture(s);
+    int crc = new_cap ? tr_capture_start(new_cap) : -1;
+    if (crc == 0) {
+        pthread_mutex_lock(&s->media_mu);
+        s->cap = new_cap;
+        pthread_mutex_unlock(&s->media_mu);
+        if (s->input) {
+            tr_input_set_portal_session(s->input, tr_capture_get_portal_session(new_cap));
+        }
+    } else if (new_cap) {
+        tr_capture_destroy(new_cap);
+    }
+    atomic_store(&s->force_idr, true);
+    return crc;
+}
+
 void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
                                    const tailhttp_req_t *req, bool is_direct_req) {
     /* Path: /api/sessions/<id>[/stats|/audio|/stream|/display] */
@@ -347,33 +380,8 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
         pthread_mutex_lock(&s->media_mu);
         if (has_fps) s->fps = new_fps;
-        tr_capture_t *old_cap = s->cap;
-        s->cap = NULL;
         pthread_mutex_unlock(&s->media_mu);
-        if (s->input) {
-            tr_input_set_portal_session(s->input, NULL);
-        }
-        if (old_cap) {
-            tr_capture_stop(old_cap);
-            tr_capture_destroy(old_cap);
-        }
-        snprintf(s->display_id, sizeof(s->display_id), "%s", disp_id);
-        if (s->input) {
-            tr_input_set_output(s->input, s->display_id);
-        }
-        tr_capture_t *new_cap = tr_host_create_capture(s);
-        int crc = new_cap ? tr_capture_start(new_cap) : -1;
-        if (crc == 0) {
-            pthread_mutex_lock(&s->media_mu);
-            s->cap = new_cap;
-            pthread_mutex_unlock(&s->media_mu);
-            if (s->input) {
-                tr_input_set_portal_session(s->input, tr_capture_get_portal_session(new_cap));
-            }
-        } else if (new_cap) {
-            tr_capture_destroy(new_cap);
-        }
-        atomic_store(&s->force_idr, true);
+        int crc = tr_host_switch_session_display_locked(s, disp_id);
         pthread_mutex_unlock(&host->mu);
         tr_json_free(body);
         if (crc != 0) {

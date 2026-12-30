@@ -196,6 +196,22 @@ static void test_idle_tick_is_inert(void) {
     assert(!st.was_any && !st.pending && !st.locked_at_arm);
 }
 
+/* Deferred privacy: a session that began while the host was locked skipped
+   privacy. The reaper must clear the deferral once no session remains, wait
+   while the host is still locked, and activate privacy once it unlocks. */
+static void test_privacy_defer_action(void) {
+    /* Nothing deferred: never act, even with a session and an unlocked host. */
+    assert(tr_lock_privacy_defer_action(false, true, true) == TR_PRIVACY_DEFER_NONE);
+    assert(tr_lock_privacy_defer_action(false, true, false) == TR_PRIVACY_DEFER_NONE);
+    assert(tr_lock_privacy_defer_action(false, false, false) == TR_PRIVACY_DEFER_NONE);
+    /* Deferred but the session is gone: drop the deferral (never activate later). */
+    assert(tr_lock_privacy_defer_action(true, false, true) == TR_PRIVACY_DEFER_CLEAR);
+    assert(tr_lock_privacy_defer_action(true, false, false) == TR_PRIVACY_DEFER_CLEAR);
+    /* Deferred with a live session: wait while locked, activate on unlock. */
+    assert(tr_lock_privacy_defer_action(true, true, true) == TR_PRIVACY_DEFER_WAIT);
+    assert(tr_lock_privacy_defer_action(true, true, false) == TR_PRIVACY_DEFER_ACTIVATE);
+}
+
 int main(void) {
     test_parse_mode();
     test_mode_name();
@@ -209,5 +225,6 @@ int main(void) {
     test_reconnect_cancels_pending_fire();
     test_reconnect_unlocked_cancels_future_fire();
     test_idle_tick_is_inert();
+    test_privacy_defer_action();
     return 0;
 }

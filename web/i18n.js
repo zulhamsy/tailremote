@@ -114,6 +114,8 @@ const EN_DICT = {
   "panel.codec": "Codec",
   "panel.hdr": "HDR",
   "panel.swapCtrlCmd": "Swap Ctrl / Cmd",
+  "panel.lanMedia": "LAN media (Tailscale)",
+  "panel.lanMediaDesc": "Prefer a direct local-network path for Tailscale sessions when both devices share a LAN. Off by default; applies to new sessions.",
   "panel.automatic": "Automatic",
   "panel.automaticCodec": "Automatic ({codec})",
   "panel.relayFixAction": "Copy AI fix prompt",

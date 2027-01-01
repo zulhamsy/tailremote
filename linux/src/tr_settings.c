@@ -292,6 +292,13 @@ static bool parse_privacy_hide_physical_from_doc(const tr_jv_t *root) {
     return false;
 }
 
+static bool parse_tailscale_lan_media_from_doc(const tr_jv_t *root) {
+    if (!root) return false;
+    const tr_jv_t *v = tr_jv_get(root, "tailscaleLanMedia");
+    if (v && v->type == TR_JV_BOOL) return v->u.b;
+    return false;
+}
+
 /* Returns a pointer valid for as long as the doc is alive; never NULL. */
 static const char *parse_privacy_text_from_doc(const tr_jv_t *root) {
     const char *text = tr_jv_str(tr_jv_get(root, "privacyText"), NULL);
@@ -317,7 +324,8 @@ static bool write_settings_state_locked(const char *path,
                                         bool privacy_hide_physical,
                                         const char *privacy_text,
                                         const char *lock_on_disconnect,
-                                        const char *lock_command) {
+                                        const char *lock_command,
+                                        bool tailscale_lan_media) {
     tr_jb_t jb;
     tr_jb_init(&jb, 256);
     tr_jb_obj_begin(&jb);
@@ -329,6 +337,7 @@ static bool write_settings_state_locked(const char *path,
         tr_jb_obj_end(&jb);
     }
     tr_jb_kv_str(&jb, "shareTab", share_tab_direct ? "direct" : "tailscale");
+    tr_jb_kv_bool(&jb, "tailscaleLanMedia", tailscale_lan_media);
     tr_jb_kv_bool(&jb, "privacyHidePhysical", privacy_hide_physical);
     tr_jb_kv_str(&jb, "privacyText",
                  privacy_text && privacy_text[0] ? privacy_text : TR_PRIVACY_TEXT_DEFAULT);
@@ -371,9 +380,10 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     const char *privacy_text = parse_privacy_text_from_doc(root);
     const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
     const char *lock_command = parse_lock_command_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct,
                                           privacy_hide_physical, privacy_text,
-                                          lock_on_disconnect, lock_command);
+                                          lock_on_disconnect, lock_command, tailscale_lan_media);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -508,9 +518,10 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct) {
     const char *privacy_text = parse_privacy_text_from_doc(root);
     const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
     const char *lock_command = parse_lock_command_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct,
                                           privacy_hide_physical, privacy_text,
-                                          lock_on_disconnect, lock_command);
+                                          lock_on_disconnect, lock_command, tailscale_lan_media);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -535,8 +546,9 @@ bool tr_settings_save_privacy_hide_physical(bool on) {
     const char *privacy_text = parse_privacy_text_from_doc(root);
     const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
     const char *lock_command = parse_lock_command_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct, on,
-                                          privacy_text, lock_on_disconnect, lock_command);
+                                          privacy_text, lock_on_disconnect, lock_command, tailscale_lan_media);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -565,9 +577,10 @@ bool tr_settings_save_privacy_text(const char *text) {
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
     const char *lock_command = parse_lock_command_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
                                           privacy_hide_physical, text,
-                                          lock_on_disconnect, lock_command);
+                                          lock_on_disconnect, lock_command, tailscale_lan_media);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -596,9 +609,10 @@ bool tr_settings_save_lock_on_disconnect(const char *mode) {
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     const char *privacy_text = parse_privacy_text_from_doc(root);
     const char *lock_command = parse_lock_command_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
                                           privacy_hide_physical, privacy_text,
-                                          mode, lock_command);
+                                          mode, lock_command, tailscale_lan_media);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;
@@ -627,9 +641,38 @@ bool tr_settings_save_lock_command(const char *cmd) {
     bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
     const char *privacy_text = parse_privacy_text_from_doc(root);
     const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    bool tailscale_lan_media = parse_tailscale_lan_media_from_doc(root);
     bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
                                           privacy_hide_physical, privacy_text,
-                                          lock_on_disconnect, cmd);
+                                          lock_on_disconnect, cmd, tailscale_lan_media);
+    tr_json_free(root);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_load_tailscale_lan_media(void) {
+    tr_jv_t *root = read_settings_doc();
+    bool on = parse_tailscale_lan_media_from_doc(root);
+    tr_json_free(root);
+    return on;
+}
+
+bool tr_settings_save_tailscale_lan_media(bool on) {
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_direct_settings_t dn;
+    parse_direct_from_doc(root, &dn);
+    bool share_tab_direct = parse_share_tab_from_doc(root);
+    bool privacy_hide_physical = parse_privacy_hide_physical_from_doc(root);
+    const char *privacy_text = parse_privacy_text_from_doc(root);
+    const char *lock_on_disconnect = parse_lock_on_disconnect_from_doc(root);
+    const char *lock_command = parse_lock_command_from_doc(root);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct,
+                                          privacy_hide_physical, privacy_text,
+                                          lock_on_disconnect, lock_command, on);
     tr_json_free(root);
     tr_settings_lock_release(lock_fd);
     return ok;

@@ -57,6 +57,9 @@ bool tr_settings_save_lock_on_disconnect(const char *mode);
 bool tr_settings_load_lock_command(char *out, size_t cap);
 bool tr_settings_save_lock_command(const char *cmd);
 
+bool tr_settings_load_tailscale_lan_media(void);
+bool tr_settings_save_tailscale_lan_media(bool on);
+
 #ifdef __cplusplus
 }
 #endif

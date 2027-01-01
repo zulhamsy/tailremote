@@ -1039,6 +1039,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
         snprintf(host->hostname, sizeof(host->hostname), "linux-host");
     }
     host->device_type = detect_device_type();
+    host->tailscale_lan_media = tr_settings_load_tailscale_lan_media();
 
     host->direct_port = TR_DIRECT_DEFAULT_PORT;
     if (!cfg->direct_mode) {

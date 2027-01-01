@@ -139,6 +139,20 @@ export function renderStreamPanel({
     segmentedField(details, t('panel.swapCtrlCmd'), [['off', t('panel.off')], ['on', t('panel.on')]],
       getSwapCtrlCmd?.() ? 'on' : 'off', (v) => setSwapCtrlCmd?.(v === 'on'));
   }
+  if (typeof getHost()?.lanMedia === 'boolean') {
+    segmentedField(details, t('panel.lanMedia'), [['off', t('panel.off')], ['on', t('panel.on')]],
+      getHost().lanMedia ? 'on' : 'off', async (v) => {
+        const enabled = v === 'on';
+        try {
+          const res = await api('/api/lan-media', 'POST', { enabled });
+          const current = getHost();
+          if (current) current.lanMedia = Boolean(res?.lanMedia ?? enabled);
+        } catch (error) {
+          showToast?.(error?.message || String(error));
+        }
+      });
+    details.append(el('p', t('panel.lanMediaDesc'), 'sub'));
+  }
   const readings = el('dl', null, 'readings');
   function reading(label) {
     const value = el('dd', 'Waiting for media…');

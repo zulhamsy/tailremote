@@ -249,6 +249,27 @@ by hand on the host machine:
 
 To keep issues organized, please upvote or comment on the pinned **[Linux Support Tracking Issue (#1)](https://github.com/LewisOrton/tailremote/issues/1)** for additional distributions, package formats (`.rpm`, Nix, Flatpak), Wayland compositors, or architectures. Open a separate issue only for concrete bugs on **Tested & Supported** setups above.
 
+## LAN media for Tailscale sessions (`tailscaleLanMedia`)
+
+Opt-in, **off by default**. When enabled, Tailscale sessions also advertise the
+host's local IPv4 addresses and allow TailRTC to use a direct LAN UDP path when
+the viewer and host share a local network, instead of keeping media on the
+Tailscale (WireGuard) path. Media stays SRTP-encrypted and signaling still goes
+through the authenticated Tailscale HTTPS session; only the UDP media path may
+leave the tunnel for the local network.
+
+Toggle it from the web viewer's **Stream → Advanced** panel once connected, or
+set it in the host settings file and restart:
+
+```sh
+# ~/.config/tailremote/settings.json  (merge carefully — keep your other keys)
+{ "tailscaleLanMedia": true }
+```
+
+The setting applies to new sessions; existing sessions keep their negotiated
+path. Direct Network sessions and local (`allow_local_offer`) sessions are
+unaffected — they already allow LAN candidates.
+
 ## Build from source
 
 Requires CMake 3.20+, Ninja, pkg-config, a C11 compiler, Wayland development headers (`wayland-protocols`), and OpenSSL (`libssl-dev` / `openssl`). Install PipeWire (`libpipewire-0.3-dev`) for audio/portal capture and `libsystemd` (`libsystemd-dev`) for `xdg-desktop-portal` support, plus `libei` (`libei-dev`) for virtual display input (`libxkbcommon` and `wl-clipboard` are runtime dependencies):

@@ -290,32 +290,38 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         return;
     }
 
-    /* Collect host IPs for ICE answer */
+    /* Collect host IPs for ICE answer. Tailscale sessions only publish the
+       tailnet address by default; when LAN media is enabled (or Direct /
+       local offers are in play) also advertise local IPv4s and allow ICE to
+       pair over the local network. */
     char ip_storage[8][64];
     const char *host_ips[8];
     size_t ip_count = 0;
-    char ts_ipv4[64] = {0};
+    pthread_mutex_lock(&host->mu);
+    bool allow_lan = is_direct_req || host->direct_http != NULL ||
+                     host->cfg.allow_local_offer || host->tailscale_lan_media;
     if (!is_direct_req) {
-        pthread_mutex_lock(&host->mu);
-        snprintf(ts_ipv4, sizeof(ts_ipv4), "%s", host->ts.ipv4);
-        pthread_mutex_unlock(&host->mu);
+        if (host->ts.ipv4[0]) snprintf(ip_storage[ip_count++], 64, "%s", host->ts.ipv4);
+        if (host->ts.ipv6[0]) snprintf(ip_storage[ip_count++], 64, "%s", host->ts.ipv6);
     }
-    if (!is_direct_req && ts_ipv4[0]) {
-        snprintf(ip_storage[ip_count], 64, "%s", ts_ipv4);
-        host_ips[ip_count] = ip_storage[ip_count];
-        ip_count++;
-    } else {
-        size_t n = tr_tailscale_local_ipv4s(ip_storage, 7);
-        for (size_t i = 0; i < n; ++i) {
-            host_ips[ip_count] = ip_storage[i];
-            ip_count++;
-        }
-        if (ip_count == 0) {
-            snprintf(ip_storage[0], 64, "127.0.0.1");
-            host_ips[0] = ip_storage[0];
-            ip_count = 1;
+    pthread_mutex_unlock(&host->mu);
+    if (allow_lan) {
+        char local[8][64];
+        size_t n = tr_tailscale_local_ipv4s(local, 8);
+        for (size_t i = 0; i < n && ip_count < 8; i++) {
+            bool dup = false;
+            for (size_t j = 0; j < ip_count; ++j) {
+                if (strcmp(ip_storage[j], local[i]) == 0) { dup = true; break; }
+            }
+            if (dup) continue;
+            snprintf(ip_storage[ip_count++], 64, "%s", local[i]);
         }
     }
+    if (ip_count == 0) {
+        snprintf(ip_storage[0], 64, "127.0.0.1");
+        ip_count = 1;
+    }
+    for (size_t i = 0; i < ip_count; ++i) host_ips[i] = ip_storage[i];
 
     tr_session_t *s = (tr_session_t *)calloc(1, sizeof(*s));
     if (!s) {
@@ -337,6 +343,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     snprintf(s->display_id, sizeof(s->display_id), "%s", display_id);
     snprintf(s->host_ip, sizeof(s->host_ip), "%s", host_ips[0]);
     s->direct = is_direct_req;
+    s->tailscale_only = !allow_lan;
     s->fps = fps;
     s->max_bitrate_bps = max_bps;
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;

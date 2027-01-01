@@ -116,6 +116,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
 
     tr_jb_kv_bool(&jb, "sameDevice", local && !host->cfg.allow_local_offer);
     tr_jb_kv_bool(&jb, "localSettings", local);
+    tr_jb_kv_bool(&jb, "lanMedia", host->tailscale_lan_media);
 
     tr_jb_kv_arr_begin(&jb, "displays");
     if (privacy_count > 0) {

@@ -173,6 +173,28 @@ tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port)
     return NULL;
 }
 
+static void handle_lan_media_control(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+    tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+    const tr_jv_t *en = tr_jv_get(body, "enabled");
+    bool has = en && en->type == TR_JV_BOOL;
+    bool enabled = has ? tr_jv_bool(en, false) : false;
+    tr_json_free(body);
+    if (!has) {
+        tailhttp_send_error(conn, 400, "Expected boolean enabled.", NULL, false);
+        return;
+    }
+    if (!tr_settings_save_tailscale_lan_media(enabled)) {
+        tailhttp_send_error(conn, 500, "Failed to save LAN media setting.", NULL, false);
+        return;
+    }
+    pthread_mutex_lock(&host->mu);
+    host->tailscale_lan_media = enabled;
+    pthread_mutex_unlock(&host->mu);
+    char resp[64];
+    int n = snprintf(resp, sizeof(resp), "{\"lanMedia\":%s}", enabled ? "true" : "false");
+    tailhttp_send_json(conn, 200, resp, (size_t)n, NULL);
+}
+
 static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
     tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
     const tr_jv_t *en_val = tr_jv_get(body, "enabled");
@@ -541,6 +563,15 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/wake") == 0) {
         tr_host_handle_wake(host, conn, req, is_direct_req, local);
+        return;
+    }
+
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/lan-media") == 0) {
+        if (is_direct_req) {
+            tailhttp_send_error(conn, 403, "Not available from Direct Network.", NULL, false);
+            return;
+        }
+        handle_lan_media_control(host, conn, req);
         return;
     }
 

@@ -155,6 +155,30 @@ int main(void) {
     assert(ds_kept.port == 41641);
     assert(strcmp(ds_kept.token, "0123456789abcdef") == 0);
 
+    /* tailscaleLanMedia: default off, round-trip, sibling preservation. */
+    assert(tr_settings_load_tailscale_lan_media() == false);
+    assert(tr_settings_save_tailscale_lan_media(true));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+
+    assert(tr_settings_save_privacy_text("LAN"));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+    assert(tr_settings_save_privacy_hide_physical(true));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+    assert(tr_settings_save_lock_on_disconnect("always"));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+    assert(tr_settings_save_lock_command("/bin/true"));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+    assert(tr_settings_save_share_tab_is_direct(false));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+    assert(tr_settings_save_direct(&ds));
+    assert(tr_settings_load_tailscale_lan_media() == true);
+
+    assert(tr_settings_save_tailscale_lan_media(false));
+    assert(tr_settings_load_tailscale_lan_media() == false);
+    assert(tr_settings_load_privacy_text(ptext, sizeof ptext));
+    assert(strcmp(ptext, "LAN") == 0);
+    assert(tr_settings_load_privacy_hide_physical() == true);
+
     cleanup_config(dir);
     unsetenv("XDG_CONFIG_HOME");
     rmdir(dir);

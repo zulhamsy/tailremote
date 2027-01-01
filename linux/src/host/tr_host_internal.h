@@ -49,6 +49,7 @@ typedef struct tr_session {
     char display_id[64];
     char host_ip[64];
     bool direct;
+    bool tailscale_only;
     int fps;
     uint32_t max_bitrate_bps;
     bool show_cursor;
@@ -110,6 +111,7 @@ struct tr_host {
     tr_mdns_t *direct_mdns;
     uint16_t direct_port;
     bool direct_want_enabled;
+    bool tailscale_lan_media;
     char direct_error[192];
     tr_transfer_t *transfer;
     tr_input_t *input;

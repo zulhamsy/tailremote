@@ -127,3 +127,17 @@ Remaining:
 - [ ] Task 4 follow-up — portal clipboard sync (`0d6608f`, `51a6d02`, `313d895`)
 - [ ] Task 6 remaining — media/VA-API fixes (`fc97f0c`, `a2b5497`, `d445749`, `1118214`, `cfccbb6`)
 - [ ] Task 7 remaining — touch long-press (`382fb7c`), soft keyboard/IME (`4f07f9c`, `bce1424`, `033b56a`), tap-to-resume (`c2f3b26`), refresh re-probe (`43fe250`), pinch/audio unlock (`c76be4c`)
+
+## Status update (portal clipboard + web mobile UX)
+
+Done:
+- [x] Portal clipboard: `313d895` (Wayland shared-data-control poll guard), `0d6608f` (portal Clipboard sync for RemoteDesktop sessions, adapted to fork's older portal flow), `51a6d02` (empty clipboard ownership + repeated external selections) — production code; portal contract/e2e tests not ported (fork lacks upstream `test_portal_pipewire` CLI harness)
+- [x] Touch long-press split (`382fb7c`)
+- [x] JIS/shift empty-code resolver (`033b56a`, adapted to keep fork Space+latched-modifier fix)
+- [x] Tap-to-resume prompt + video playback controller (`c2f3b26`)
+- [x] Pinch during audio unlock + resume muted video (`c76be4c`)
+
+Deferred (depend on upstream refactors not in Tier 1):
+- [ ] `bce1424` JIS IME release (needs upstream Android fallback/soft-keyboard refactor)
+- [ ] `4f07f9c` soft keyboard spacers / IME commit (needs upstream soft keyboard state refactor)
+- [ ] `43fe250` refresh-rate re-probe (needs upstream `streamQueue`/`enqueueStreamUpdate` refactor)

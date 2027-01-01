@@ -201,6 +201,34 @@ static void refill_pacer_tokens(tailrtc_t *rtc,
     }
 }
 
+static uint32_t rtp_header_ts(const uint8_t *hdr)
+{
+    return ((uint32_t)hdr[4] << 24) |
+           ((uint32_t)hdr[5] << 16) |
+           ((uint32_t)hdr[6] << 8)  |
+           (uint32_t)hdr[7];
+}
+
+static int nack_spans_video_gap(const tailrtc_t *rtc, const uint16_t *seqs, size_t count)
+{
+    const uint64_t last = atomic_load_explicit(&rtc->last_kf_req_ms, memory_order_relaxed);
+    const tailrtc_rtp_hist_entry_t *first = NULL;
+    for (size_t i = 0; i < count; i++) {
+        uint16_t seq = seqs[i];
+        const tailrtc_rtp_hist_entry_t *entry = &rtc->rtp_history[seq & TAILRTC_HISTORY_MASK];
+        if (!entry->valid || entry->seq != seq || entry->send_ms <= last) {
+            first = NULL;
+            continue;
+        }
+        if (!first || seq != (uint16_t)(seqs[i - 1] + 1u)) first = entry;
+        if ((uint16_t)(seq - first->seq) >= 3u && entry->send_ms >= first->send_ms + 120u &&
+            rtp_header_ts(first->data) != rtp_header_ts(entry->data)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void handle_nack_retransmissions(tailrtc_t *rtc,
                                         const uint16_t *seqs,
                                         size_t seq_count)
@@ -361,6 +389,9 @@ void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len)
             }
         }
         if (ev.got_nack && ev.nack_seq_count > 0) {
+            if (ev.nack_seq_count >= 4u && nack_spans_video_gap(rtc, ev.nack_seqs, ev.nack_seq_count)) {
+                tailrtc_fire_request_keyframe(rtc);
+            }
             handle_nack_retransmissions(rtc, ev.nack_seqs, ev.nack_seq_count);
         }
         if (ev.got_twcc && ev.twcc_pkt && ev.twcc_len >= 20u) {
@@ -470,14 +501,6 @@ void tailrtc_drain_audio_ring(tailrtc_t *rtc)
     }
 }
 
-static uint32_t rtp_header_ts(const uint8_t *hdr)
-{
-    return ((uint32_t)hdr[4] << 24) |
-           ((uint32_t)hdr[5] << 16) |
-           ((uint32_t)hdr[6] << 8)  |
-           (uint32_t)hdr[7];
-}
-
 /* Returns:
  *   0 if slab is drained (or not connected)
  *   1 if backpressured with EAGAIN/EWOULDBLOCK (caller should enable POLLOUT)
@@ -549,18 +572,14 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
                 uint64_t now_ms = tailrtc_now_ms();
                 const uint64_t stale_ms = in_overuse ? 180ULL : 250ULL;
                 if (now_ms > slot->enqueue_ms && (now_ms - slot->enqueue_ms) > stale_ms) {
-                    uint64_t dropped = 0;
-                    do {
-                        tailrtc_slab_release_read(&rtc->tx_slab, idx);
-                        rtc->has_protected_slot = 0;
-                        dropped++;
-                    } while ((slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx)) != NULL);
-                    rtc->tx_mid_frame = 0;
-                    if (rtc->pacer_tokens_bytes < 0.0) {
-                        rtc->pacer_tokens_bytes = clean_lan ? max_burst_bytes : 0.0;
-                    }
-                    atomic_fetch_add_explicit(&rtc->tx_slab.drops, dropped, memory_order_relaxed);
+                    tailrtc_mutex_lock(&rtc->send_lock);
+                    uint32_t dropped = tailrtc_slab_used(&rtc->tx_slab);
+                    tailrtc_slab_release_read(&rtc->tx_slab, idx + dropped - 1u);
                     atomic_store_explicit(&rtc->slab_kf_pending, 1, memory_order_release);
+                    tailrtc_mutex_unlock(&rtc->send_lock);
+                    rtc->has_protected_slot = 0;
+                    rtc->pacer_tokens_bytes = clean_lan ? max_burst_bytes : 0.0;
+                    atomic_fetch_add_explicit(&rtc->tx_slab.drops, dropped, memory_order_relaxed);
                     break;
                 }
             }

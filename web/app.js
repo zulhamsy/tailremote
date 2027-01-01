@@ -290,15 +290,19 @@ function startViewer() {
     $('revealBar').classList.remove('visible');
     scheduleHide(delay);
   }
+  function canCollapse() {
+    return hasPlayedFirstFrame && !toolbarPinned && !panel.open && $('connection').hidden &&
+      !$('viewer').classList.contains('bar-dragging');
+  }
   function collapse() {
     clearTimeout(hideTimer);
-    if (!hasPlayedFirstFrame || toolbarPinned || panel.open || !$('connection').hidden) return;
+    if (!canCollapse()) return;
     toolbar.classList.add('collapsed');
     $('revealBar').classList.add('visible');
   }
   function scheduleHide(delay = 2400) {
     clearTimeout(hideTimer);
-    if (!hasPlayedFirstFrame || toolbarPinned || panel.open || !$('connection').hidden) return;
+    if (!canCollapse()) return;
     const baseMs = typeof delay === 'number' ? delay : 2400;
     const waitMs = Math.max(baseMs, initialHideUntil - performance.now());
     hideTimer = setTimeout(() => {

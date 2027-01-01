@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { canOpenInNewTab, canRemoveDisplay, isPrivacyMonitor } from './display-switcher.js';
+import { installBarDrag } from './mobile-ui.js';
 import { localizeError, t } from './i18n.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
 
@@ -65,6 +66,7 @@ export function installPanels({
   showToast,
   restoreStageFocus,
 }) {
+  installBarDrag(toolbar, clearHideTimer, scheduleHide, restoreStageFocus);
   const content = $('panelContent');
   let activeTrigger = null;
   let disposeStream = null;

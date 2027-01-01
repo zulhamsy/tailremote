@@ -111,3 +111,19 @@
 - [ ] `node --test tests/*.test.mjs` → all pass.
 - [ ] Review diff for accidental removal of fork features.
 - [ ] Summarize adopted commits and remaining Tier 1 gaps.
+
+## Status (2027-01-01)
+
+Done:
+- [x] Task 1 — stabilize test_mdns baseline (`056cfe4`)
+- [x] Task 2 — SRTP HMAC EVP_MD_CTX (`2e7405c`)
+- [x] Task 3 — web IME key normalization + flush (`f1f1583`, web subset)
+- [x] Task 4 (core) — clipboard broadcast, file downloads, Unicode input (`c3a2376`) + reconciled fork clipboard watcher removed in favour of upstream transfer monitor
+- [x] Task 5 — Linux GPU offload VA-API SHM upload + NVENC scaling (`774c95f`, HDR10 bits skipped because fork baseline lacks HDR10)
+- [x] Task 6 (partial) — SCTP ABORT validation (`524a712`), NACK early keyframe (`2196ed8`), queue-expiry frame boundary fix (`8502567`)
+- [x] Task 7 (partial) — draggable top control bar + guarded storage (`e6baf38`, `7c358ba`, `78de7a6` storage helpers)
+
+Remaining:
+- [ ] Task 4 follow-up — portal clipboard sync (`0d6608f`, `51a6d02`, `313d895`)
+- [ ] Task 6 remaining — media/VA-API fixes (`fc97f0c`, `a2b5497`, `d445749`, `1118214`, `cfccbb6`)
+- [ ] Task 7 remaining — touch long-press (`382fb7c`), soft keyboard/IME (`4f07f9c`, `bce1424`, `033b56a`), tap-to-resume (`c2f3b26`), refresh re-probe (`43fe250`), pinch/audio unlock (`c76be4c`)

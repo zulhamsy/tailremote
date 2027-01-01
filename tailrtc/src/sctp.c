@@ -408,7 +408,21 @@ int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t le
                 atomic_store_explicit(&sctp->dc_open_atomic, 0, memory_order_release);
             }
         } else if (ctype == SCTP_CHUNK_ABORT) {
+            bool t_bit = (cflags & SCTP_ABORT_FLAG_T) != 0u;
+            bool vtag_ok = false;
+            if (sctp->state == SCTP_STATE_COOKIE_WAIT ||
+                sctp->state == SCTP_STATE_COOKIE_ECHOED ||
+                sctp->state == SCTP_STATE_ESTABLISHED) {
+                vtag_ok = t_bit ? (sctp->peer_vtag != 0u && rx_vtag == sctp->peer_vtag)
+                                : (rx_vtag == sctp->local_vtag);
+            }
+            if (!vtag_ok) {
+                return -4;
+            }
             sctp->state = SCTP_STATE_CLOSED;
+            sctp->t1_active = 0;
+            sctp->t3_active = 0;
+            sctp->sack_pending = 0;
             atomic_store_explicit(&sctp->established_atomic, 0, memory_order_release);
             atomic_store_explicit(&sctp->dc_open_atomic, 0, memory_order_release);
             return 0;

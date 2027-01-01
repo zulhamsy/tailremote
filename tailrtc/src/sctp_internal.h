@@ -23,6 +23,9 @@
 #define SCTP_DATA_FLAG_B 0x02u
 #define SCTP_DATA_FLAG_U 0x04u
 
+/* ABORT chunk flags (RFC 9260 section 3.3.7) */
+#define SCTP_ABORT_FLAG_T 0x01u
+
 /* WebRTC DataChannel PPIDs (RFC 8831) */
 #define SCTP_PPID_DCEP         50u
 #define SCTP_PPID_STRING       51u

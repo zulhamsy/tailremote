@@ -464,13 +464,25 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
 
   const hangulDegradedKeys = new Set(['', 'HangulMode', 'Process', 'Unidentified', 'Alt', 'AltGraph']);
   const hangulDegradedKeyCodes = new Set([21, 18, 229]);
+  const imeKeyCodes = new Map([
+    ['HangulMode', 'Lang1'],
+    ['HanjaMode', 'Lang2'],
+    ['KanaMode', 'KanaMode'],
+    ['Hiragana', 'KanaMode'],
+    ['Katakana', 'KanaMode'],
+    ['HiraganaKatakana', 'KanaMode'],
+    ['Convert', 'Convert'],
+    ['NonConvert', 'NonConvert'],
+    ['Eisu', 'Lang2'],
+    ['Alphanumeric', 'Lang2'],
+  ]);
   function rawKeyCode(event) {
     return event.code && event.code !== 'Unidentified' ? event.code : '';
   }
   function resolveKeyCode(event) {
     const raw = rawKeyCode(event);
-    if (getHost?.()?.platform === 'windows' && event.key === 'HangulMode') return 'Lang1';
-    return raw;
+    if (event.key === 'HangulMode') return 'Lang1';
+    return raw || imeKeyCodes.get(event.key) || '';
   }
   function matchesResolvedEntry(raw, event, entry) {
     if (!entry) return false;

@@ -37,6 +37,24 @@ test('inputSender encodes IntlBackslash, IntlRo, and IntlYen into binary key fra
   ]);
 });
 
+test('inputSender encodes IME DOM codes in binary key frames', () => {
+  const frames = [];
+  const send = inputSender({
+    readyState: 'open', bufferedAmount: 0,
+    send(data) { frames.push(new Uint8Array(data).slice()); },
+  });
+  const decoder = new TextDecoder();
+  for (const code of ['Lang1', 'Lang2', 'KanaMode', 'Convert', 'NonConvert']) {
+    frames.length = 0;
+    send({ type: 'key', action: 'down', code, modifiers: 0, repeat: false });
+    send({ type: 'key', action: 'up', code, modifiers: 0, repeat: false });
+    assert.deepEqual(frames.map(frame => ({
+      op: frame[0], modifiers: frame[1], repeat: frame[2],
+      length: frame[3], code: decoder.decode(frame.subarray(4)),
+    })), [5, 6].map(op => ({op, modifiers: 0, repeat: 0, length: code.length, code})));
+  }
+});
+
 test('inputSender keeps drag moves on reliable channel and flushes pending drag move before mouse-up', () => {
   const relFrames = [];
   const unrelFrames = [];
